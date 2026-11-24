@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  D166 SOURCE-ONLY, NON-SHIPPING candidate. The reviewed
+  apps/windows/packaging/Package.appxmanifest does NOT reference this file.
+  Do not enable/install this exception before Windows OS policy, installer
+  lifecycle, Public-hotspot and owner UX tests pass.
+
+  This MSIX schema has NO source-address, interface, or per-session expiry
+  restriction.
+  Private-only UDP discovery can be blocked on Android-hosted Wi-Fi hotspots
+  Windows categorizes as Public. It is NOT a universal permissions solution.
+-->
+<desktop2:Extension
+    xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+    Category="windows.firewallRules">
+  <desktop2:FirewallRules Executable="OpenDrop.Windows.exe">
+    <desktop2:Rule Direction="in" IPProtocol="UDP"
+                   LocalPortMin="43992" LocalPortMax="43992"
+                   Profile="private" />
+  </desktop2:FirewallRules>
+</desktop2:Extension>

@@ -1,6 +1,6 @@
-# P1-A: manual SOURCE-COMPILATION gate only; not release packaging or OS acceptance.
+# D166: manual source/SDK validation and unsigned packaging only; not release or OS acceptance.
 # There is deliberately no push/pull_request/schedule trigger and no artifact upload.
-name: Windows x64 build-only (unsigned MSIX)
+name: Windows x64 D166 SDK validation (unsigned MSIX)
 
 on:
   workflow_dispatch:
@@ -22,6 +22,14 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Require the exact D166 validation branch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -cne 'refs/heads/verification/d166-windows-firewall-sdk-20261124') {
+            throw 'This manual validation is restricted to the authorized D166 branch.'
+          }
+          Write-Host "Validated branch ref: $env:GITHUB_REF"
+
       - name: Check out reviewed public source only
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -77,6 +85,19 @@ jobs:
             Where-Object { Test-Path -LiteralPath $_ } |
             Select-Object -First 1
           if (-not $dumpbin) { throw 'VS2022 x64 dumpbin.exe not found' }
+          $compiler = Get-ChildItem -LiteralPath $vcTools -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'bin/Hostx64/x64/cl.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $compiler) { throw 'VS2022 x64 cl.exe not found' }
+          $compilerInfo = @(& $compiler /Bv 2>&1)
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC compiler version query failed' }
+          $compilerInfo | ForEach-Object { Write-Host $_ }
+          $compilerText = $compilerInfo -join "`n"
+          if ($compilerText -notmatch 'Compiler Version\s+\d+\.\d+\.\d+') {
+            throw 'MSVC compiler version was not identified'
+          }
           $sdkBin = Join-Path "${env:ProgramFiles(x86)}" 'Windows Kits/10/bin'
           $makeappx = Get-ChildItem -LiteralPath $sdkBin -Directory |
             Sort-Object Name -Descending |
@@ -86,11 +107,49 @@ jobs:
           if (-not $makeappx) { throw 'Windows SDK x64 makeappx.exe missing' }
           Write-Host "VS2022: $vs"
           Write-Host "MSBuild: $msbuild"
+          Write-Host "VS2022 C++ compiler: $compiler"
           Write-Host "VS2022 Dumpbin: $dumpbin"
           Write-Host "Windows SDK MakeAppx: $makeappx"
           "OPENDROP_MSBUILD=$msbuild" >> $env:GITHUB_ENV
+          "OPENDROP_CL=$compiler" >> $env:GITHUB_ENV
           "OPENDROP_DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
           "OPENDROP_MAKEAPPX=$makeappx" >> $env:GITHUB_ENV
+
+      - name: Compile GET-only probe and run Release policy tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = 'apps/windows/firewall/build'
+          cmake -S apps/windows/firewall -B $build -G 'Visual Studio 17 2022' -A x64 -DOPENDROP_BUILD_WINDOWS_FIREWALL_READONLY=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Windows firewall diagnostic CMake configuration failed' }
+          $cache = Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt')
+          $sdk = ($cache | Where-Object { $_ -match '^CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION:STRING=(.+)$' } | Select-Object -First 1) -replace '^CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION:STRING=', ''
+          if (-not $sdk) { throw 'CMake did not record the selected Windows SDK version' }
+          Write-Host "Selected Windows SDK: $sdk"
+          cmake --build $build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC Release build of the policy tests or GET-only probe failed' }
+          ctest --test-dir $build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'Release policy tests failed' }
+          $probe = Join-Path $build 'Release/opendrop-windows-firewall-readonly.exe'
+          if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'Compiled GET-only probe is missing' }
+          Write-Host "Compiled GET-only probe: $probe"
+          Write-Host 'The probe was compiled and was not executed.'
+
+      - name: Run Python source and package-staging guardrails
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONDONTWRITEBYTECODE = '1'
+          py -3 --version
+          if ($LASTEXITCODE -ne 0) { throw 'Python 3 launcher is unavailable' }
+          py -3 -m unittest discover -s apps/windows/firewall -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'Windows firewall source guardrails failed' }
+          py -3 -m unittest discover -s apps/windows/packaging/firewall -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'MSIX candidate/staging guardrails failed' }
+          if (Test-Path -LiteralPath 'apps/windows/firewall/__pycache__' -PathType Container) {
+            throw 'Python source cache was created in the worktree'
+          }
+          if (Test-Path -LiteralPath 'apps/windows/packaging/firewall/__pycache__' -PathType Container) {
+            throw 'Python package cache was created in the worktree'
+          }
 
       - name: Build actual x64 Explorer COM DLL using MSVC
         run: |
@@ -223,3 +282,26 @@ jobs:
           Write-Host "SHA-256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $package.FullName).Hash)"
           Write-Host 'C++ DLL, WinUI executable, TEST ONLY artwork, Share Target and COM Explorer registrations PRESENT.'
           Write-Host 'BUILD-ONLY: no install, GUI activation, signing or artifact upload.'
+
+      - name: Pack and inspect disposable D166 firewall candidate with default validation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sourceUnpack = Join-Path $env:RUNNER_TEMP 'opendrop-msix-inspect'
+          $staging = Join-Path $env:RUNNER_TEMP 'opendrop-d166-msix-staging'
+          $candidate = Join-Path $env:RUNNER_TEMP 'opendrop-d166-firewall-candidate.msix'
+          $candidateUnpack = Join-Path $env:RUNNER_TEMP 'opendrop-d166-msix-repacked'
+          if (-not (Test-Path -LiteralPath $sourceUnpack -PathType Container)) {
+            throw 'Real unsigned app package was not unpacked by the existing build step'
+          }
+          foreach ($path in @($staging, $candidate, $candidateUnpack)) {
+            if (Test-Path -LiteralPath $path) { throw "Disposable output already exists: $path" }
+          }
+          py -3 apps/windows/packaging/firewall/d166_makeappx.py prepare --source-dir $sourceUnpack --staging-dir $staging
+          if ($LASTEXITCODE -ne 0) { throw 'Disposable package staging failed' }
+          & $env:OPENDROP_MAKEAPPX pack /d $staging /p $candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Default MakeAppx pack validation failed' }
+          & $env:OPENDROP_MAKEAPPX unpack /p $candidate /d $candidateUnpack
+          if ($LASTEXITCODE -ne 0) { throw 'MakeAppx candidate unpack failed' }
+          py -3 apps/windows/packaging/firewall/d166_makeappx.py verify --package $candidate --unpacked-dir $candidateUnpack
+          if ($LASTEXITCODE -ne 0) { throw 'Packed candidate manifest, payload, or signature verification failed' }
+          Write-Host 'MakeAppx default validation was used. No package was signed or installed.'
