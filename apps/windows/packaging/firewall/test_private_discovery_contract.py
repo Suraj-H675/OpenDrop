@@ -15,9 +15,11 @@ import tempfile
 import unittest
 import zipfile
 import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 from d166_makeappx import (
     FOUNDATION,
+    DESKTOP2,
     PAYLOAD,
     add_candidate_to_manifest,
     prepare_staging,
@@ -25,6 +27,7 @@ from d166_makeappx import (
     verify_candidate,
     verify_current_package_is_unchanged,
     verify_packaged_manifest,
+    verify_manifest_delta,
     verify_packed_package,
 )
 
@@ -117,16 +120,52 @@ class SourceOnlyManifestContract(unittest.TestCase):
                 self.assertEqual((staging / relative).read_bytes(), b"fixture payload only")
             staged = ET.parse(staging / "AppxManifest.xml").getroot()
             verify_packaged_manifest(staged)
-            serialized = (staging / "AppxManifest.xml").read_text()
-            document = serialized.split("?>", 1)[1]
-            root_start = document.split(">", 1)[0]
-            self.assertIn("xmlns:desktop2=", root_start)
+            document = minidom.parse(str(staging / "AppxManifest.xml"))
+            self.assertEqual(document.documentElement.getAttribute("xmlns:desktop2"), DESKTOP2)
+
+    def test_generated_package_extensions_and_namespace_declarations_survive(self) -> None:
+        # Synthetic SDK-like fixture: a pre-existing package extension and an
+        # ignorable prefix that is not used in an element name.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "source"
+            staging = root / "staging"
+            source.mkdir()
+            original = MANIFEST.read_text().replace(
+                'IgnorableNamespaces="uap com desktop4 desktop5 rescap"',
+                'xmlns:extra="urn:fixture:extra" IgnorableNamespaces="uap com desktop4 desktop5 rescap extra"',
+            ).replace(
+                "<Capabilities>",
+                '<Extensions><uap:Extension Category="windows.publisherCacheFolders">'
+                '<uap:PublisherCacheFolders /></uap:Extension></Extensions><Capabilities>',
+            )
+            baseline = source / "AppxManifest.xml"
+            baseline.write_text(original, encoding="utf-8")
+            for relative in PAYLOAD:
+                payload = source / relative
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(b"fixture payload only")
+            prepare_staging(source, staging)
+            candidate = staging / "AppxManifest.xml"
+            verify_manifest_delta(baseline, candidate)
+            self.assertIn('xmlns:extra="urn:fixture:extra"', candidate.read_text())
+            self.assertEqual(baseline.read_text(), original)
+            tree = ET.parse(candidate)
+            package_extensions = tree.getroot().find(q(FOUNDATION, "Extensions"))
+            self.assertEqual(len(package_extensions), 2)
+            package_extensions.remove(package_extensions[0])
+            tree.write(candidate, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "differs beyond"):
+                verify_manifest_delta(baseline, candidate)
 
     def test_packed_package_verification_rejects_a_signature(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             unpacked = root / "unpacked"
             unpacked.mkdir()
+            source = root / "source"
+            source.mkdir()
+            (source / "AppxManifest.xml").write_bytes(MANIFEST.read_bytes())
             (unpacked / "AppxManifest.xml").write_bytes(MANIFEST.read_bytes())
             manifest = ET.parse(unpacked / "AppxManifest.xml")
             add_candidate_to_manifest(manifest.getroot(), copy.deepcopy(self.fragment))
@@ -135,6 +174,9 @@ class SourceOnlyManifestContract(unittest.TestCase):
                 payload = unpacked / relative
                 payload.parent.mkdir(parents=True, exist_ok=True)
                 payload.write_bytes(b"fixture payload only")
+                baseline = source / relative
+                baseline.parent.mkdir(parents=True, exist_ok=True)
+                baseline.write_bytes(payload.read_bytes())
 
             package = root / "candidate.msix"
             with zipfile.ZipFile(package, "w") as archive:
@@ -143,13 +185,13 @@ class SourceOnlyManifestContract(unittest.TestCase):
                     archive.writestr(name, "metadata")
                 for relative in PAYLOAD:
                     archive.write(unpacked / relative, relative)
-            self.assertEqual(len(verify_packed_package(package, unpacked)), 64)
+            self.assertEqual(len(verify_packed_package(package, unpacked, source)), 64)
 
             signed_package = root / "signed.msix"
             with zipfile.ZipFile(signed_package, "w") as archive:
                 archive.writestr("AppxSignature.p7x", "signature fixture")
             with self.assertRaisesRegex(ValueError, "signed"):
-                verify_packed_package(signed_package, unpacked)
+                verify_packed_package(signed_package, unpacked, source)
 
     def test_reject_broader_rules_and_malicious_manifest_changes(self) -> None:
         def wrong(group: str, value: str) -> ET.Element:

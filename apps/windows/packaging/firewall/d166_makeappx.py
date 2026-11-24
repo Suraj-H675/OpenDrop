@@ -10,6 +10,8 @@ import sys
 import zipfile
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 
 
 HERE = Path(__file__).resolve().parent
@@ -157,7 +159,7 @@ def verify_packaged_manifest(manifest: ET.Element) -> None:
         raise ValueError("Share Target or Explorer registrations changed")
 
     package_extensions = manifest.findall(q(FOUNDATION, "Extensions"))
-    if len(package_extensions) != 1 or len(package_extensions[0]) != 1:
+    if len(package_extensions) != 1:
         raise ValueError("Expected one package-level Extensions element")
     firewall_extensions = [
         node
@@ -178,6 +180,57 @@ def verify_packaged_manifest(manifest: ET.Element) -> None:
         raise ValueError("Unexpected additional desktop2 firewall rule")
     if "desktop2" not in manifest.get("IgnorableNamespaces", "").split():
         raise ValueError("desktop2 namespace is not declared ignorable")
+
+
+def manifest_shape(node: ET.Element) -> tuple:
+    return (
+        node.tag, sorted(node.attrib.items()), (node.text or "").strip(),
+        tuple(manifest_shape(child) for child in node),
+    )
+
+
+def verify_manifest_delta(source: Path, candidate: Path) -> None:
+    expected = add_candidate_to_manifest(ET.parse(source).getroot())
+    actual = ET.parse(candidate).getroot()
+    verify_packaged_manifest(actual)
+    if manifest_shape(expected) != manifest_shape(actual):
+        raise ValueError("Candidate manifest differs beyond the exact firewall extension")
+
+
+def write_staged_manifest(source: Path, destination: Path) -> None:
+    # Preserve SDK-generated prefixes and declarations, including prefixes
+    # referenced only by IgnorableNamespaces or other attribute values.
+    document = minidom.parse(str(source))
+    root = document.documentElement
+    if root.hasAttribute("xmlns:desktop2") and root.getAttribute("xmlns:desktop2") != DESKTOP2:
+        raise ValueError("Conflicting desktop2 namespace")
+    root.setAttribute("xmlns:desktop2", DESKTOP2)
+    ignorable = root.getAttribute("IgnorableNamespaces").split()
+    if "desktop2" not in ignorable:
+        ignorable.append("desktop2")
+    root.setAttribute("IgnorableNamespaces", " ".join(ignorable))
+    extensions = [
+        node for node in root.childNodes
+        if node.nodeType == node.ELEMENT_NODE
+        and node.namespaceURI == FOUNDATION and node.localName == "Extensions"
+    ]
+    if len(extensions) > 1:
+        raise ValueError("Multiple package-level Extensions elements")
+    if extensions:
+        container = extensions[0]
+    else:
+        name = f"{root.prefix}:Extensions" if root.prefix else "Extensions"
+        container = document.createElementNS(FOUNDATION, name)
+        capabilities = next((
+            node for node in root.childNodes
+            if node.nodeType == node.ELEMENT_NODE
+            and node.namespaceURI == FOUNDATION and node.localName == "Capabilities"
+        ), None)
+        root.insertBefore(container, capabilities)
+    fragment = minidom.parse(str(CANDIDATE)).documentElement
+    container.appendChild(document.importNode(fragment, deep=True))
+    destination.write_bytes(document.toxml(encoding="utf-8"))
+    verify_manifest_delta(source, destination)
 
 
 def prepare_staging(source_dir: Path, staging_dir: Path) -> None:
@@ -215,12 +268,12 @@ def prepare_staging(source_dir: Path, staging_dir: Path) -> None:
                     raise ValueError(f"Unexpected package metadata path: {name}")
                 metadata.unlink()
 
-        add_candidate_to_manifest(tree.getroot())
-        tree.write(
-            temporary_dir / "AppxManifest.xml",
-            encoding="utf-8",
-            xml_declaration=True,
-        )
+        original_extensions = tree.getroot().find(q(FOUNDATION, "Extensions"))
+        print("Baseline package extension categories:", [
+            node.get("Category") for node in
+            (original_extensions if original_extensions is not None else ())
+        ])
+        write_staged_manifest(source_manifest, temporary_dir / "AppxManifest.xml")
         for relative in PAYLOAD:
             payload = temporary_dir / relative
             if not payload.is_file() or payload.stat().st_size == 0:
@@ -232,7 +285,7 @@ def prepare_staging(source_dir: Path, staging_dir: Path) -> None:
         raise
 
 
-def verify_packed_package(package: Path, unpacked_dir: Path) -> str:
+def verify_packed_package(package: Path, unpacked_dir: Path, source_dir: Path) -> str:
     package = package.resolve()
     unpacked_dir = unpacked_dir.resolve()
     if not package.is_file() or package.stat().st_size == 0:
@@ -257,12 +310,13 @@ def verify_packed_package(package: Path, unpacked_dir: Path) -> str:
     manifest_path = unpacked_dir / "AppxManifest.xml"
     if not manifest_path.is_file():
         raise ValueError("MakeAppx unpacked manifest is missing")
-    tree = ET.parse(manifest_path)
-    verify_packaged_manifest(tree.getroot())
+    verify_manifest_delta(source_dir / "AppxManifest.xml", manifest_path)
     for relative in PAYLOAD:
         payload = unpacked_dir / relative
         if not payload.is_file() or payload.stat().st_size == 0:
             raise ValueError(f"MakeAppx package payload is missing or empty: {relative}")
+        if payload.read_bytes() != (source_dir / relative).read_bytes():
+            raise ValueError(f"Candidate changed baseline payload: {relative}")
 
     digest = hashlib.sha256()
     with package.open("rb") as stream:
@@ -280,6 +334,7 @@ def main() -> int:
     verify = commands.add_parser("verify")
     verify.add_argument("--package", type=Path, required=True)
     verify.add_argument("--unpacked-dir", type=Path, required=True)
+    verify.add_argument("--source-dir", type=Path, required=True)
     args = parser.parse_args()
 
     try:
@@ -287,12 +342,12 @@ def main() -> int:
             prepare_staging(args.source_dir, args.staging_dir)
             print(f"Disposable staging prepared: {args.staging_dir}")
         else:
-            digest = verify_packed_package(args.package, args.unpacked_dir)
+            digest = verify_packed_package(args.package, args.unpacked_dir, args.source_dir)
             print(f"Unsigned D166 candidate MSIX: {args.package.stat().st_size} bytes")
             print(f"SHA-256: {digest}")
             print("Package-level rule verified: OpenDrop.Windows.exe, inbound UDP 43992, Private only")
-            print("Share Target and Explorer registrations verified; signature absent")
-    except (OSError, ET.ParseError, ValueError, zipfile.BadZipFile) as error:
+            print("Baseline manifest and inspected payload preserved except exact firewall declaration; signature absent")
+    except (OSError, ET.ParseError, ExpatError, ValueError, zipfile.BadZipFile) as error:
         print(f"D166 package validation failed: {error}", file=sys.stderr)
         return 1
     return 0

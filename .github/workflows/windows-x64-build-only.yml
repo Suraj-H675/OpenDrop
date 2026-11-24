@@ -283,6 +283,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Default MakeAppx pack validation failed' }
           & $env:OPENDROP_MAKEAPPX unpack /p $candidate /d $candidateUnpack
           if ($LASTEXITCODE -ne 0) { throw 'MakeAppx candidate unpack failed' }
-          py -3 apps/windows/packaging/firewall/d166_makeappx.py verify --package $candidate --unpacked-dir $candidateUnpack
+          py -3 apps/windows/packaging/firewall/d166_makeappx.py verify --package $candidate --unpacked-dir $candidateUnpack --source-dir $sourceUnpack
           if ($LASTEXITCODE -ne 0) { throw 'Packed candidate manifest, payload, or signature verification failed' }
           Write-Host 'MakeAppx default validation was used. No package was signed or installed.'
