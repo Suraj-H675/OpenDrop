@@ -24,6 +24,7 @@ using opendrop::windows_firewall::Snapshot;
 namespace {
 static_assert(sizeof(HRESULT) == sizeof(std::int32_t));
 static_assert(sizeof(VARIANT_BOOL) == sizeof(std::int16_t));
+static_assert(S_OK == 0 && VARIANT_TRUE == -1 && VARIANT_FALSE == 0);
 
 constexpr NET_FW_PROFILE_TYPE2 Profiles[] = {
     NET_FW_PROFILE2_DOMAIN,
@@ -33,7 +34,8 @@ constexpr NET_FW_PROFILE_TYPE2 Profiles[] = {
 
 template <typename Getter>
 std::optional<bool> readBoolean(Getter getter) {
-    VARIANT_BOOL value = VARIANT_FALSE;
+    // An unwritten output must remain unknown even if the getter returns S_OK.
+    VARIANT_BOOL value = 1;
     const HRESULT result = getter(&value);
     return opendrop::windows_firewall::decodeComBoolean(
         static_cast<std::int32_t>(result), static_cast<std::int16_t>(value));

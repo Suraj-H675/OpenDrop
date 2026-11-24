@@ -27,6 +27,13 @@ if(OPENDROP_BUILD_WINDOWS_FIREWALL_READONLY)
     if(NOT WIN32)
         message(FATAL_ERROR "Only a real Windows SDK can build this Win32 COM probe")
     endif()
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
+       NOT CMAKE_CXX_COMPILER_VERSION OR
+       NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
+        message(FATAL_ERROR "D166 requires an identified MSVC compiler and Windows SDK")
+    endif()
+    message(STATUS "D166 MSVC compiler: ${CMAKE_CXX_COMPILER_VERSION} (${CMAKE_CXX_COMPILER})")
+    message(STATUS "D166 selected Windows SDK: ${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
     add_executable(opendrop-windows-firewall-readonly WindowsFirewallReadOnly.cpp)
     target_compile_features(opendrop-windows-firewall-readonly PRIVATE cxx_std_17)
     target_link_libraries(opendrop-windows-firewall-readonly PRIVATE

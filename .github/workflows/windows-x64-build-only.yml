@@ -85,19 +85,6 @@ jobs:
             Where-Object { Test-Path -LiteralPath $_ } |
             Select-Object -First 1
           if (-not $dumpbin) { throw 'VS2022 x64 dumpbin.exe not found' }
-          $compiler = Get-ChildItem -LiteralPath $vcTools -Directory |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName 'bin/Hostx64/x64/cl.exe' } |
-            Where-Object { Test-Path -LiteralPath $_ } |
-            Select-Object -First 1
-          if (-not $compiler) { throw 'VS2022 x64 cl.exe not found' }
-          $compilerInfo = @(& $compiler /Bv 2>&1)
-          if ($LASTEXITCODE -ne 0) { throw 'MSVC compiler version query failed' }
-          $compilerInfo | ForEach-Object { Write-Host $_ }
-          $compilerText = $compilerInfo -join "`n"
-          if ($compilerText -notmatch 'Compiler Version\s+\d+\.\d+\.\d+') {
-            throw 'MSVC compiler version was not identified'
-          }
           $sdkBin = Join-Path "${env:ProgramFiles(x86)}" 'Windows Kits/10/bin'
           $makeappx = Get-ChildItem -LiteralPath $sdkBin -Directory |
             Sort-Object Name -Descending |
@@ -107,11 +94,9 @@ jobs:
           if (-not $makeappx) { throw 'Windows SDK x64 makeappx.exe missing' }
           Write-Host "VS2022: $vs"
           Write-Host "MSBuild: $msbuild"
-          Write-Host "VS2022 C++ compiler: $compiler"
           Write-Host "VS2022 Dumpbin: $dumpbin"
           Write-Host "Windows SDK MakeAppx: $makeappx"
           "OPENDROP_MSBUILD=$msbuild" >> $env:GITHUB_ENV
-          "OPENDROP_CL=$compiler" >> $env:GITHUB_ENV
           "OPENDROP_DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
           "OPENDROP_MAKEAPPX=$makeappx" >> $env:GITHUB_ENV
 
@@ -121,10 +106,6 @@ jobs:
           $build = 'apps/windows/firewall/build'
           cmake -S apps/windows/firewall -B $build -G 'Visual Studio 17 2022' -A x64 -DOPENDROP_BUILD_WINDOWS_FIREWALL_READONLY=ON
           if ($LASTEXITCODE -ne 0) { throw 'Windows firewall diagnostic CMake configuration failed' }
-          $cache = Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt')
-          $sdk = ($cache | Where-Object { $_ -match '^CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION:STRING=(.+)$' } | Select-Object -First 1) -replace '^CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION:STRING=', ''
-          if (-not $sdk) { throw 'CMake did not record the selected Windows SDK version' }
-          Write-Host "Selected Windows SDK: $sdk"
           cmake --build $build --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'MSVC Release build of the policy tests or GET-only probe failed' }
           ctest --test-dir $build -C Release --output-on-failure

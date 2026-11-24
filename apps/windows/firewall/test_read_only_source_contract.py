@@ -47,6 +47,7 @@ class ReadOnlyWindowsFirewallSource(unittest.TestCase):
         self.assertIn("static_assert(sizeof(HRESULT)", native)
         self.assertIn("static_assert(sizeof(VARIANT_BOOL)", native)
         self.assertIn("decodeComBoolean(", native)
+        self.assertIn("VARIANT_BOOL value = 1;", native)
         self.assertNotIn("return value == VARIANT_TRUE", native)
         self.assertIn("#ifdef NDEBUG", test)
         self.assertIn("inspectComBooleanConversion", test)
