@@ -1,0 +1,55 @@
+name: Linux core regressions
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: File integrity, recovery, and cancellation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # The previously verified D154 hosted build ran this compiler.
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the push or PR merge revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Set up the pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Compile locked core tests
+        run: cargo test --locked -p opendrop-core --lib --no-default-features --no-run
+
+      - name: Exercise offline receipt recovery, integrity, and cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          selected=(
+            durable_receipts_tests::restart_preserves_durable_verified_receipt_and_does_not_republish
+            durable_receipts_tests::crash_after_file_publication_recovers_by_read_only_hash_inspection
+            durable_receipts_tests::absence_or_hash_mismatch_never_manufactures_completion
+            receiver::tests::cancellation_is_only_precommit_and_terminal
+          )
+          report="$RUNNER_TEMP/opendrop-core-regressions.txt"
+          cargo test --frozen -p opendrop-core --lib --no-default-features \
+            -- --exact "${selected[@]}" --color never --format pretty --test-threads=1 | tee "$report"
+          # libtest exits successfully for filters that match zero tests.
+          for case_name in "${selected[@]}"; do
+            grep -Fx "test $case_name ... ok" "$report" > /dev/null
+          done
