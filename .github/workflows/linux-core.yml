@@ -53,3 +53,13 @@ jobs:
           for case_name in "${selected[@]}"; do
             grep -Fx "test $case_name ... ok" "$report" > /dev/null
           done
+
+      - name: Check Linux discovery feedback without a device
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/opendrop-discovery-feedback"
+          rustc --edition=2021 --test apps/linux/receiver/src/runtime/nearby_lan/diagnostics.rs -o "$binary"
+          test_name=tests::saturated_local_traffic_does_not_mask_remote_evidence_or_owner_stop
+          "$binary" --exact "$test_name" --format pretty --color never | tee "$binary.log"
+          grep -Fx "test $test_name ... ok" "$binary.log" > /dev/null

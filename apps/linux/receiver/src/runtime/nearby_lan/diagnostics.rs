@@ -1,0 +1,176 @@
+//! Owner-visible discovery feedback only. The counters never identify a peer or
+//! decide whether any connection, trust decision or transfer may proceed.
+use std::io;
+use std::net::Ipv4Addr;
+
+// All counters saturate: untrusted UDP cannot create unbounded logs or UI.
+pub const DIAGNOSTIC_COUNT_LIMIT: u16 = 64;
+
+pub enum Observation {
+    Rejected,
+    WrongRole,
+    Permitted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NearbyCounts {
+    pub received: u16,
+    local_source: u16,
+    pub rejected: u16,
+    pub wrong_role: u16,
+    pub permitted: u16,
+    pub tcp_attempts: u16,
+}
+impl NearbyCounts {
+    pub fn bump(value: &mut u16) {
+        *value = value.saturating_add(1).min(DIAGNOSTIC_COUNT_LIMIT);
+    }
+
+    pub fn record(&mut self, source: Ipv4Addr, local: Ipv4Addr, observation: Observation) {
+        Self::bump(&mut self.received);
+        Self::bump(match observation {
+            // The transport already rejected this address. It is not evidence
+            // of a *remote* rejection, even if its datagram was malformed.
+            Observation::Rejected if source == local => &mut self.local_source,
+            Observation::Rejected => &mut self.rejected,
+            Observation::WrongRole => &mut self.wrong_role,
+            Observation::Permitted => &mut self.permitted,
+        });
+    }
+
+    pub fn timeout_class(&self, owner_running: bool) -> NearbyFailure {
+        if !owner_running {
+            NearbyFailure::Cancelled
+        } else if self.received == 0 {
+            NearbyFailure::NoPackets
+        } else if self.local_source > 0
+            && self.rejected == 0
+            && self.wrong_role == 0
+            && self.permitted == 0
+        {
+            NearbyFailure::OnlyLocalSource
+        } else if self.rejected > 0 {
+            NearbyFailure::RejectedPackets
+        } else if self.wrong_role > 0 {
+            NearbyFailure::WrongRole
+        } else {
+            NearbyFailure::NoPermittedCandidate
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NearbyFailure {
+    NoPrivateLink,
+    TcpListenerBind,
+    UdpSocketBind,
+    UdpDeviceBind,
+    UdpSend,
+    UdpReceive,
+    LinkChanged,
+    TooManyPackets,
+    NoPackets,
+    OnlyLocalSource,
+    RejectedPackets,
+    WrongRole,
+    NoPermittedCandidate,
+    TcpConnect,
+    Cancelled,
+}
+impl NearbyFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoPrivateLink => "No unique permitted physical private link",
+            Self::TcpListenerBind => "TCP receiver socket bind failed",
+            Self::UdpSocketBind => "UDP discovery socket bind failed",
+            Self::UdpDeviceBind => "UDP Wi-Fi device binding failed",
+            Self::UdpSend => "UDP discovery announcement send failed",
+            Self::UdpReceive => "UDP discovery receive failed",
+            Self::LinkChanged => "Physical private link changed during discovery",
+            Self::TooManyPackets => "Untrusted UDP packet limit reached",
+            Self::NoPackets => "No UDP advertisements observed",
+            Self::OnlyLocalSource => {
+                "Only local-address traffic was observed; no remote advertisement was seen"
+            }
+            Self::RejectedPackets => "UDP advertisements received but rejected",
+            Self::WrongRole => "UDP advertisements received with wrong sender role",
+            Self::NoPermittedCandidate => "No permitted source-derived sender candidate",
+            Self::TcpConnect => "Permitted discovery candidate but source-bound TCP connect failed",
+            Self::Cancelled => "Discovery cancelled by foreground owner",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NearbyDiagnosticError {
+    code: NearbyFailure,
+    counts: NearbyCounts,
+}
+impl std::fmt::Display for NearbyDiagnosticError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code.label())
+    }
+}
+impl std::error::Error for NearbyDiagnosticError {}
+
+pub fn diagnostic_error(
+    code: NearbyFailure,
+    counts: NearbyCounts,
+    kind: io::ErrorKind,
+) -> io::Error {
+    io::Error::new(kind, NearbyDiagnosticError { code, counts })
+}
+
+/// Safe, capped local owner Qt status. This contains no network endpoint,
+/// identity, file metadata or untrusted packet bytes.
+pub fn safe_ui_diagnostic(error: &io::Error) -> Option<String> {
+    let diagnostic = error.get_ref()?.downcast_ref::<NearbyDiagnosticError>()?;
+    let c = diagnostic.counts;
+    Some(format!(
+        "Nearby: {} (UDP seen {}, rejected {}, wrong role {}, candidates {}, TCP attempts {}, local-source {}).",
+        diagnostic.code.label(),
+        c.received,
+        c.rejected,
+        c.wrong_role,
+        c.permitted,
+        c.tcp_attempts,
+        c.local_source,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_local_traffic_does_not_mask_remote_evidence_or_owner_stop() {
+        let local = Ipv4Addr::new(192, 168, 50, 20);
+        let peer = Ipv4Addr::new(192, 168, 50, 21);
+        let mut counts = NearbyCounts::default();
+        for _ in 0..100 {
+            counts.record(local, local, Observation::Rejected);
+        }
+        assert_eq!(counts.timeout_class(true), NearbyFailure::OnlyLocalSource);
+        let e = diagnostic_error(counts.timeout_class(true), counts, io::ErrorKind::TimedOut);
+        let summary = safe_ui_diagnostic(&e).unwrap();
+        assert!(summary.contains("Only local-address traffic"), "{summary}");
+        assert!(summary.contains("UDP seen 64, rejected 0"), "{summary}");
+        assert!(
+            summary.contains("TCP attempts 0, local-source 64"),
+            "{summary}"
+        );
+
+        // Local and total counters have already saturated; equality of those
+        // counters must not hide a later observation from another address.
+        for (event, reason) in [
+            (Observation::Rejected, NearbyFailure::RejectedPackets),
+            (Observation::WrongRole, NearbyFailure::WrongRole),
+            (Observation::Permitted, NearbyFailure::NoPermittedCandidate),
+        ] {
+            let mut mixed = counts;
+            mixed.record(peer, local, event);
+            assert_eq!(mixed.timeout_class(true), reason);
+            assert_eq!(mixed.timeout_class(false), NearbyFailure::Cancelled);
+        }
+    }
+}

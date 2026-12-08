@@ -25,132 +25,38 @@ use std::time::{Duration, Instant};
 const SESSION_DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 
-// All counters saturate: untrusted UDP cannot create unbounded logs or UI.
-const DIAGNOSTIC_COUNT_LIMIT: u16 = 64;
+mod diagnostics;
+pub(super) use diagnostics::safe_ui_diagnostic;
+#[cfg(test)]
+use diagnostics::DIAGNOSTIC_COUNT_LIMIT;
+use diagnostics::{diagnostic_error, NearbyCounts, NearbyFailure, Observation};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct NearbyCounts {
-    pub received: u16,
-    pub rejected: u16,
-    pub wrong_role: u16,
-    pub permitted: u16,
-    pub tcp_attempts: u16,
-}
 impl NearbyCounts {
-    fn bump(value: &mut u16) {
-        *value = value.saturating_add(1).min(DIAGNOSTIC_COUNT_LIMIT);
-    }
-
     fn consider(
         &mut self,
         bytes: &[u8],
         source: Ipv4Addr,
         link: &LocalLink,
     ) -> Option<NearbyCandidate> {
-        Self::bump(&mut self.received);
         let candidate = match NearbyCandidate::from_packet(bytes, source, link.source, link.prefix)
         {
             Ok(candidate) => candidate,
             Err(DiscoveryRejection::WrongLogicalRole) => {
-                Self::bump(&mut self.wrong_role);
+                self.record(source, link.source, Observation::WrongRole);
                 return None;
             }
             Err(_) => {
-                Self::bump(&mut self.rejected);
+                self.record(source, link.source, Observation::Rejected);
                 return None;
             }
         };
         if candidate.receiver_tcp_direction() != Ok(TcpDirection::LocalConnects) {
-            Self::bump(&mut self.wrong_role);
+            self.record(source, link.source, Observation::WrongRole);
             return None;
         }
-        Self::bump(&mut self.permitted);
+        self.record(source, link.source, Observation::Permitted);
         Some(candidate)
     }
-
-    fn timeout_class(&self, owner_running: bool) -> NearbyFailure {
-        if !owner_running {
-            NearbyFailure::Cancelled
-        } else if self.received == 0 {
-            NearbyFailure::NoPackets
-        } else if self.rejected > 0 {
-            NearbyFailure::RejectedPackets
-        } else if self.wrong_role > 0 {
-            NearbyFailure::WrongRole
-        } else {
-            NearbyFailure::NoPermittedCandidate
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NearbyFailure {
-    NoPrivateLink,
-    TcpListenerBind,
-    UdpSocketBind,
-    UdpDeviceBind,
-    UdpSend,
-    UdpReceive,
-    LinkChanged,
-    TooManyPackets,
-    NoPackets,
-    RejectedPackets,
-    WrongRole,
-    NoPermittedCandidate,
-    TcpConnect,
-    Cancelled,
-}
-impl NearbyFailure {
-    fn label(self) -> &'static str {
-        match self {
-            Self::NoPrivateLink => "No unique permitted physical private link",
-            Self::TcpListenerBind => "TCP receiver socket bind failed",
-            Self::UdpSocketBind => "UDP discovery socket bind failed",
-            Self::UdpDeviceBind => "UDP Wi-Fi device binding failed",
-            Self::UdpSend => "UDP discovery announcement send failed",
-            Self::UdpReceive => "UDP discovery receive failed",
-            Self::LinkChanged => "Physical private link changed during discovery",
-            Self::TooManyPackets => "Untrusted UDP packet limit reached",
-            Self::NoPackets => "No UDP advertisements observed",
-            Self::RejectedPackets => "UDP advertisements received but rejected",
-            Self::WrongRole => "UDP advertisements received with wrong sender role",
-            Self::NoPermittedCandidate => "No permitted source-derived sender candidate",
-            Self::TcpConnect => "Permitted discovery candidate but source-bound TCP connect failed",
-            Self::Cancelled => "Discovery cancelled by foreground owner",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct NearbyDiagnosticError {
-    code: NearbyFailure,
-    counts: NearbyCounts,
-}
-impl std::fmt::Display for NearbyDiagnosticError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code.label())
-    }
-}
-impl std::error::Error for NearbyDiagnosticError {}
-
-fn diagnostic_error(code: NearbyFailure, counts: NearbyCounts, kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, NearbyDiagnosticError { code, counts })
-}
-
-/// Safe, capped local owner Qt status. This contains no network endpoint,
-/// identity, file metadata or untrusted packet bytes.
-pub(super) fn safe_ui_diagnostic(error: &io::Error) -> Option<String> {
-    let diagnostic = error.get_ref()?.downcast_ref::<NearbyDiagnosticError>()?;
-    let c = diagnostic.counts;
-    Some(format!(
-        "Nearby: {} (UDP seen {}, rejected {}, wrong role {}, candidates {}, TCP attempts {}).",
-        diagnostic.code.label(),
-        c.received,
-        c.rejected,
-        c.wrong_role,
-        c.permitted,
-        c.tcp_attempts,
-    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -542,6 +448,27 @@ mod tests {
         );
         assert_eq!(stats.permitted, 1);
         assert_eq!(stats.received, 4);
+    }
+
+    #[test]
+    fn local_source_traffic_is_not_reported_as_a_rejected_remote_sender() {
+        let link = LocalLink {
+            interface: "fixture-link".into(),
+            source: "192.168.50.20".parse().unwrap(),
+            prefix: 24,
+        };
+        let local_frame = NearbyBeacon::fresh(AdvertisedRole::ReceiverTcpListener)
+            .unwrap()
+            .encode();
+        let mut counts = NearbyCounts::default();
+        for _ in 0..2 {
+            assert!(counts.consider(&local_frame, link.source, &link).is_none());
+        }
+        let error = diagnostic_error(counts.timeout_class(true), counts, io::ErrorKind::TimedOut);
+        let status = safe_ui_diagnostic(&error).unwrap();
+        assert!(status.contains("Only local-address traffic"), "{status}");
+        assert!(status.contains("UDP seen 2, rejected 0"), "{status}");
+        assert!(status.contains("TCP attempts 0"), "{status}");
     }
 
     #[test]
