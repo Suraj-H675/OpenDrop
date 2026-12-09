@@ -6,6 +6,8 @@
 //! The production Android bridge is compiled ONLY on Android, and never
 //! constructs software/private-file signing identities.
 
+#[cfg(all(not(feature = "offline-smoke"), any(target_os = "android", test)))]
+mod receipt_outcome;
 #[cfg(not(feature = "offline-smoke"))]
 pub mod recovery;
 #[cfg(not(feature = "offline-smoke"))]

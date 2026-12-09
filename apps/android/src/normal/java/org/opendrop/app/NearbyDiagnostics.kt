@@ -21,7 +21,6 @@ enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = fa
     HotspotWaitExpired("Hotspot wait expired without a permitted TCP peer", true),
     HotspotCancelled("Hotspot wait cancelled; no transfer authorized", true),
     PreNetworkFailed("Transfer preparation failed before hotspot listener selection", true),
-    ForegroundStopped("Nearby session stopped because the app left the foreground", true),
 }
 
 /** A terminal result survives delayed ordinary-LAN discovery callbacks and
@@ -45,9 +44,82 @@ internal class NearbyStatusPolicy {
     private var last = ""
     private var terminal = false
 
-    @Synchronized fun resetForOwnerAttempt() {
+    private var owner: Any? = null
+    private var stopping = false
+    private var stopMessageShown = false
+    private var nativeFinal = false
+    private var confirmedFiles = 0
+
+    // A later failed lookup cannot undo an authenticated delivery. Retain the
+    // prior warning only while explicitly checking that exact ID in this Activity.
+    private data class CleanupWarning(val id: String, val summary: String)
+    private var cleanupWarning: CleanupWarning? = null
+    private var recoveringId: String? = null
+
+    @JvmOverloads @Synchronized fun resetForOwnerAttempt(recoveryId: String? = null): Any {
+        recoveringId = recoveryId
+        if (cleanupWarning?.id != recoveryId) cleanupWarning = null
         last = ""
         terminal = false
+        stopping = false
+        stopMessageShown = false
+        nativeFinal = false
+        confirmedFiles = 0
+        return Any().also { owner = it }
+    }
+
+    @Synchronized fun retire(token: Any) {
+        if (token === owner) owner = null
+    }
+
+    @Synchronized fun acceptForOwner(token: Any, message: String, terminalEvent: Boolean): Boolean =
+        token === owner && accept(message, terminalEvent)
+
+    @Synchronized fun requestStop(): Boolean {
+        if (owner == null || nativeFinal || stopping) return false
+        stopping = true
+        if (terminal) return false
+        stopMessageShown = true
+        last = "Stopping this share. If delivery is uncertain, use Recover rather than resending."
+        terminal = true // keep discovery from reporting over the outstanding native result
+        return true
+    }
+
+    /** Only the active call's authenticated outcome can settle a provisional stop.
+     * Return true only to continue an explicitly selected multi-file share. */
+    @Synchronized fun recordResult(
+        token: Any, result: GuestReceiptResult, position: Int, total: Int,
+    ): Boolean {
+        if (token !== owner || nativeFinal) return false
+        when (result) {
+            is GuestReceiptResult.Confirmed -> {
+                if (!result.recovered) confirmedFiles = position
+                val more = position < total
+                val proceed = more && result.cleanupConfirmed && !stopping
+                last = if (result.recovered) "Delivery confirmed by the recovered receipt ${result.id}."
+                    else if (total > 1) "The receiver confirmed file $position of $total."
+                    else "The receiver confirmed delivery."
+                if (!result.cleanupConfirmed) {
+                    last += " This phone could not confirm cleanup of its local recovery record. " +
+                        "Do not resend. If ${result.id} is still listed, use Recover for that entry."
+                }
+                if (more && !proceed) last += " Later files in this share were not sent."
+                cleanupWarning = if (result.cleanupConfirmed) null else CleanupWarning(result.id, last)
+                terminal = !proceed
+                nativeFinal = !proceed
+                return proceed
+            }
+            is GuestReceiptResult.Unconfirmed -> {
+                // Keep an actual transport diagnostic unless the engine has more
+                // specific receipt uncertainty or is settling a provisional stop.
+                if (!terminal || stopMessageShown || result.pending) last = result.message
+                if (confirmedFiles > 0 && total > 1)
+                    last += " Earlier files confirmed by the receiver: $confirmedFiles of $total."
+                terminal = true
+                nativeFinal = true
+                return false
+            }
+        }
     }
 
     @Synchronized fun accept(message: String, terminalEvent: Boolean = false): Boolean {
@@ -57,7 +129,12 @@ internal class NearbyStatusPolicy {
         return true
     }
 
-    @Synchronized fun current(): String = last
+    @Synchronized fun current(): String {
+        val previous = cleanupWarning
+        if (previous == null || previous.id != recoveringId || previous.summary == last) return last
+        return if (last.isEmpty()) previous.summary
+            else "Previous delivery: ${previous.summary}\nCurrent receipt check: $last"
+    }
     @Synchronized fun isFinal(): Boolean = terminal
 }
 

@@ -2,7 +2,10 @@ package org.opendrop.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.DialogInterface
+import android.content.Intent
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -23,6 +26,10 @@ class ShareIngressActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var send: Button
     private lateinit var recover: Button
+    private lateinit var recoveryNotice: TextView
+    private val recipientChoices = RecipientChoiceOwner<AlertDialog> { it.dismiss() }
+    private val recoveryQuery = RecoveryQueryPermit()
+    private var resumedForInput = false
     private var discovery: NearbyLocalDiscovery? = null
     private data class SeenCandidate(
         val candidate: NearbyLocalWire.Candidate,
@@ -72,11 +79,15 @@ class ShareIngressActivity : Activity() {
         }
         column.addView(send)
         column.addView(recover)
+        recoveryNotice = TextView(this).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        column.addView(recoveryNotice)
         column.addView(Button(this).apply {
             text = "Cancel and close connection"
             setOnClickListener {
                 cancelTransfer()
-                updateStatus("Cancelled; no automatic re-upload. Use recovery after uncertain completion.", terminal = true)
             }
         })
         status = TextView(this).apply {
@@ -88,7 +99,10 @@ class ShareIngressActivity : Activity() {
     }
 
     private fun updateStatus(message: String, terminal: Boolean = false) {
-        if (!nearbyStatus.accept(message, terminal)) return
+        if (nearbyStatus.accept(message, terminal)) renderStatus()
+    }
+
+    private fun renderStatus() {
         runOnUiThread {
             // Read the current monotonic policy, not a queued stale message.
             if (!isDestroyed) status.text = nearbyStatus.current()
@@ -96,7 +110,10 @@ class ShareIngressActivity : Activity() {
     }
 
     private fun cancelTransfer() {
-        bridge?.cancel()
+        recoveryQuery.revoke()
+        val current = bridge ?: return
+        if (nearbyStatus.requestStop()) renderStatus()
+        current.cancel()
     }
 
     override fun onStart() {
@@ -128,7 +145,9 @@ class ShareIngressActivity : Activity() {
     }
 
     private fun chooseRecipient(recoveryId: String?) {
-        if (sending || isFinishing || isDestroyed) return
+        if (!canChooseRecipient()) return
+        val route = RecipientChoice.Route(recoveryId)
+        recipientChoices.begin(route)
         val now = SystemClock.elapsedRealtime()
         nearby.entries.removeAll { now - it.value.observedAtMs > 12_000L }
         val candidates = nearby.values
@@ -139,7 +158,7 @@ class ShareIngressActivity : Activity() {
             // Only offer the existing-hotspot fallback. A candidate address
             // neither proves hotspot ownership nor authenticates the receiver.
             val title = if (recoveryId == null) "Share privately nearby" else "Recover result nearby"
-            AlertDialog.Builder(this)
+            showChoice(route, AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(
                     "No LAN receiver found. If this phone is already hosting a Wi-Fi hotspot, " +
@@ -147,56 +166,95 @@ class ShareIngressActivity : Activity() {
                         "It cannot confirm or turn on your hotspot. " +
                         "Verify the ten-digit code on BOTH devices before sharing."
                 )
-                .setPositiveButton("Wait for nearby device") { _, _ ->
-                    startTransfer(recoveryId, null, true)
+                .setPositiveButton("Wait for nearby device") { shown, _ ->
+                    startTransfer(route, shown, null, true)
                 }
-                .setNegativeButton("Cancel", null)
-                .show()
+                .setNegativeButton("Cancel", null))
             return
         }
         // Candidate names/indices are UNTRUSTED. Selection only chooses
         // a local route, never a trusted identity or an Offer authorization.
-        AlertDialog.Builder(this)
+        showChoice(route, AlertDialog.Builder(this)
             .setTitle("Select nearby recipient")
             .setItems(candidates.mapIndexed { index, _ ->
                 "Nearby OpenDrop device ${index + 1} (unverified)"
-            }.toTypedArray()) { _, selected ->
-                if (!isFinishing && !isDestroyed)
-                    startTransfer(recoveryId, candidates[selected], false)
+            }.toTypedArray()) { shown, selected ->
+                candidates.getOrNull(selected)?.let { startTransfer(route, shown, it, false) }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            .setNegativeButton("Cancel", null))
     }
 
+    override fun onResume() {
+        super.onResume()
+        resumedForInput = true
+    }
+
+    override fun onPause() {
+        resumedForInput = false
+        invalidateRecipientInput()
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        // Another intent is never permission to finish a previous dialog's action.
+        invalidateRecipientInput()
+        super.onNewIntent(intent)
+    }
+
+    private fun invalidateRecipientInput() {
+        recipientChoices.invalidate()
+        recoveryQuery.revoke()
+    }
+
+    private fun canChooseRecipient() =
+        resumedForInput && !sending && !isFinishing && !isDestroyed && !isChangingConfigurations
+
+    private fun showChoice(choice: RecipientChoice, builder: AlertDialog.Builder) {
+        if (!canChooseRecipient() || !recipientChoices.isCurrent(choice)) return
+        val dialog = builder.create()
+        if (!recipientChoices.bind(choice, dialog)) return
+        dialog.setOnDismissListener { recipientChoices.dismissed(choice, dialog) }
+        dialog.show()
+    }
+
+    private fun takeVisibleChoice(choice: RecipientChoice, shown: DialogInterface): Boolean =
+        canChooseRecipient() && shown is AlertDialog && shown.isShowing &&
+            recipientChoices.take(choice, shown)
+
     private fun chooseRecovery() {
-        if (sending || isFinishing || isDestroyed) return
-        try {
-            val entries = ProtectedReceiptStore(this).pendingIds()
-            if (entries.isEmpty()) {
-                updateStatus("No unexpired pending receipts. Never resend an uncertain file blindly.")
-                return
-            }
-            // Only the owner can choose the EXACT transfer ID. A second
-            // unresolved record is never hidden by a global latest pointer.
-            AlertDialog.Builder(this)
-                .setTitle("Recover one existing committed receipt")
-                .setItems(entries.toTypedArray()) { _, choice ->
-                    if (!isFinishing && !isDestroyed)
-                        chooseRecipient(entries[choice])
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        } catch (_: Exception) {
-            updateStatus("Pending receipts are unavailable; no file was re-uploaded.")
-        }
+        if (!canChooseRecipient()) return
+        val lookup = RecipientChoice.Lookup()
+        recipientChoices.begin(lookup)
+        recoveryNotice.visibility = View.GONE
+        presentRecoveryOptions({ canChooseRecipient() && recipientChoices.isCurrent(lookup) },
+            { ProtectedReceiptStore(this).pendingIds() },
+            showNotice = { message ->
+                // Local button feedback must not replace (or be swallowed by)
+                // the authenticated receipt and cleanup warning in the status view.
+                recoveryNotice.text = message
+                recoveryNotice.visibility = View.VISIBLE
+            },
+            showChoices = { entries ->
+                showChoice(lookup, AlertDialog.Builder(this)
+                    .setTitle("Recover one existing committed receipt")
+                    .setItems(entries.toTypedArray()) { shown, selected ->
+                        val id = entries.getOrNull(selected)
+                        if (id != null && takeVisibleChoice(lookup, shown)) chooseRecipient(id)
+                    }
+                    .setNegativeButton("Cancel", null))
+            })
     }
 
     private fun startTransfer(
-        selectedRecoveryId: String?,
+        route: RecipientChoice.Route,
+        shown: DialogInterface,
         recipient: NearbyLocalWire.Candidate?,
         reverseTcp: Boolean,
     ) {
-        if (sending) return
+        // This is the last main-thread boundary before replacing the receipt status
+        // and constructing a native bridge. A late or duplicate click has no effect.
+        if (!takeVisibleChoice(route, shown)) return
+        val selectedRecoveryId = route.recoveryId
         val recovery = selectedRecoveryId != null
         val host = if (reverseTcp) "auto" else recipient?.address?.hostAddress
         val number = if (reverseTcp) NearbyLocalWire.transferPort else recipient?.port
@@ -206,56 +264,65 @@ class ShareIngressActivity : Activity() {
         }
         discovery?.close()
         discovery = null
-        nearbyStatus.resetForOwnerAttempt()
+        recoveryNotice.visibility = View.GONE
+        val token = nearbyStatus.resetForOwnerAttempt(selectedRecoveryId)
         val localBridge = AndroidGuestBridge(this, sources) { code, count ->
             val message = if (code == NearbyDiagnostic.HotspotBeaconSent)
                 "${code.label} (bounded count: $count)"
             else code.label
-            updateStatus(message, terminal = code.terminalFailure)
+            if (nearbyStatus.acceptForOwner(token, message, code.terminalFailure)) renderStatus()
         }
         bridge = localBridge
+        if (recovery) recoveryQuery.arm(route)
         sending = true
         send.isEnabled = false
         recover.isEnabled = false
         updateStatus(if (recovery) "Checking the exact committed receipt…" else "Hashing the granted source stream…")
         Thread({
+            val total = if (recovery) 1 else sources.size
+            var position = 1
             try {
                 if (recovery) {
-                    val id = selectedRecoveryId
-                        ?.takeIf { it in localBridge.pendingRecoveryIds() }
-                        ?: error("Selected recovery is unavailable. Never blindly reupload.")
-                    val result = if (reverseTcp)
-                            GuestNative.recoverHotspot(localBridge, id, host, number)
-                    else GuestNative.recoverOne(localBridge, id, host, number)
-                    updateStatus(result, terminal = true)
+                    val result = recoveryQuery.query(route, localBridge::pendingRecoveryIds) { id ->
+                        if (reverseTcp) GuestNative.recoverHotspot(localBridge, id, host, number)
+                        else GuestNative.recoverOne(localBridge, id, host, number)
+                    }
+                    nearbyStatus.recordResult(token, result, 1, 1)
+                    renderStatus()
                 } else {
                     for ((index, source) in sources.withIndex()) {
+                        position = index + 1
                         updateStatus("Preparing granted source ${index + 1}/${sources.size}; hotspot socket not yet selected.")
                         val result = if (reverseTcp)
                             GuestNative.sendHotspot(localBridge, index, source.name,
                                 source.declaredSize ?: -1L, host, number)
                         else GuestNative.sendOne(
                             localBridge, index, source.name, source.declaredSize ?: -1L, host, number)
-                        if (reverseTcp && !result.startsWith("OK:") &&
-                            !localBridge.reachedHotspotSelection()) {
-                            updateStatus(NearbyDiagnostic.PreNetworkFailed.label, terminal = true)
-                        } else {
-                            updateStatus(result, terminal =
-                                !result.startsWith("OK:") || index == sources.lastIndex)
+                        val outcome = GuestReceiptResult.parse(result, null)
+                        if (reverseTcp && outcome is GuestReceiptResult.Unconfirmed && !outcome.pending &&
+                            !localBridge.isCancelled() && !localBridge.reachedHotspotSelection()) {
+                            nearbyStatus.acceptForOwner(token, NearbyDiagnostic.PreNetworkFailed.label, true)
                         }
-                        if (!result.startsWith("OK:")) break
+                        val proceed = nearbyStatus.recordResult(token, outcome, position, total)
+                        renderStatus()
+                        if (!proceed) break
                     }
                 }
             } catch (_: Exception) {
-                if (reverseTcp && !localBridge.reachedHotspotSelection())
-                    updateStatus(NearbyDiagnostic.PreNetworkFailed.label, terminal = true)
-                else updateStatus("Transfer unavailable or interrupted; no success claimed.", terminal = true)
+                val message = if (reverseTcp && !localBridge.isCancelled() && !localBridge.reachedHotspotSelection())
+                    NearbyDiagnostic.PreNetworkFailed.label
+                else "Transfer unavailable or interrupted; no delivery confirmed."
+                nearbyStatus.recordResult(token, GuestReceiptResult.Unconfirmed(message), position, total)
+                renderStatus()
             } catch (_: UnsatisfiedLinkError) {
-                updateStatus("Native Rust guest engine is missing. This build cannot send.")
+                nearbyStatus.recordResult(token, GuestReceiptResult.Unconfirmed(
+                    "Native Rust guest engine is missing. This build cannot send."), position, total)
+                renderStatus()
             } finally {
                 localBridge.cancel()
                 runOnUiThread {
                     if (bridge !== localBridge) return@runOnUiThread
+                    nearbyStatus.retire(token)
                     bridge = null
                     sending = false
                     if (!isDestroyed) {
@@ -286,7 +353,6 @@ class ShareIngressActivity : Activity() {
         // sensitive SAS dialog alive. The encrypted token, if already
         // persisted after GuestReady, survives for manual receipt recovery.
         foreground = false
-        if (sending) updateStatus(NearbyDiagnostic.ForegroundStopped.label, terminal = true)
         cancelTransfer()
         discovery?.close()
         discovery = null
@@ -294,6 +360,7 @@ class ShareIngressActivity : Activity() {
     }
 
     override fun onDestroy() {
+        invalidateRecipientInput()
         cancelTransfer()
         super.onDestroy()
     }

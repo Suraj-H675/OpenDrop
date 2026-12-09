@@ -3,6 +3,7 @@
 //! or direct default-network socket exists in this module.
 #![cfg(target_os = "android")]
 
+use crate::receipt_outcome::ReceiptPath;
 use crate::recovery::{recover_committed, PendingRecovery};
 use crate::sender::{connect_guest, prehash_source, prepare_offer};
 use crate::{Result, SendError};
@@ -496,10 +497,9 @@ fn send_one(
     let mut source = UriStream::open(port, index)?;
     let receipt = authenticated.send_one(&offered, &mut source, |record| {
         port.persist_recovery(record)
-    })?;
+    });
     drop(source);
-    port.finish_recovery(offered.id().as_str())?;
-    Ok(format!("OK:{}", receipt.transfer_id.as_str()))
+    ReceiptPath::Send.finish(receipt, |id| port.finish_recovery(id))
 }
 
 fn recover_one(
@@ -519,9 +519,8 @@ fn recover_one(
         return Err(SendError::Protocol("wrong recovery record ID"));
     }
     let socket = port.open_network(host, tcp_port, reverse_tcp)?;
-    let receipt = recover_committed(socket, &identity, &record, active)?;
-    port.finish_recovery(id)?;
-    Ok(format!("RECOVERED:{}", receipt.transfer_id.as_str()))
+    let receipt = recover_committed(socket, &identity, &record, active);
+    ReceiptPath::Recover.finish(receipt, |id| port.finish_recovery(id))
 }
 
 fn reply(env: &mut JNIEnv, result: Result<String>) -> jstring {

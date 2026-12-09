@@ -54,6 +54,20 @@ jobs:
             grep -Fx "test $case_name ... ok" "$report" > /dev/null
           done
 
+      - name: Check Android receipt outcomes without a device
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            receipt_outcome::tests::a_failed_local_clear_does_not_reverse_an_authenticated_receipt
+            receipt_outcome::tests::unresolved_rejected_and_cancelled_results_never_clear_or_confirm
+          )
+          report="$RUNNER_TEMP/opendrop-receipt-outcomes.txt"
+          cargo test --locked -p opendrop-android-sender --lib -- --exact "${cases[@]}" --color never --format pretty | tee "$report"
+          for case_name in "${cases[@]}"; do
+            grep -Fx "test $case_name ... ok" "$report" > /dev/null
+          done
+
       - name: Check Linux discovery feedback without a device
         shell: bash
         run: |

@@ -117,6 +117,11 @@ class GuestRuntimeInstrumentation : Instrumentation() {
             "correct private directed broadcast and no default route")
         checkpoint = "hotspot-fallback-client-interface-ownership"
         checkHotspotRouteInventory()
+        checkpoint = "receipt-and-local-cleanup-are-independent"
+        checkGuestReceiptOutcomes()
+        checkRecoveryLookupFeedback()
+        checkRecipientChoiceOwnership()
+        checkRecoveryDispatchOwnership()
         checkpoint = "d150-safe-hotspot-stage-and-terminal-status-diagnostics"
         requireTest(classifyHotspotInterfaceCount(0) == NearbyDiagnostic.HotspotInterfaceMissing,
             "missing fallback route is explicit")
