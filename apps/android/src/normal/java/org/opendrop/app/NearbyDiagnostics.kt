@@ -5,17 +5,18 @@ package org.opendrop.app
  * A state is emitted only after the corresponding operation completes/fails.
  */
 enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = false) {
-    HotspotInterfaceSelected("Hotspot interface selected; checking local listener"),
-    HotspotInterfaceMissing("Hotspot unavailable: no permitted local AP interface", true),
-    HotspotInterfaceAmbiguous("Hotspot unavailable: multiple permitted AP interfaces", true),
-    HotspotInterfaceInspectionFailed("Hotspot interface inspection failed", true),
+    HotspotInterfaceSelected("One candidate local address found; checking listener"),
+    HotspotInterfaceMissing("No eligible local address for the hotspot fallback", true),
+    HotspotInterfaceAmbiguous("Hotspot fallback unavailable: local address or interface is ambiguous", true),
+    HotspotClientInventoryUnresolved("Could not identify all Wi-Fi/Ethernet client interfaces; not listening", true),
+    HotspotInterfaceInspectionFailed("Could not inspect the local interfaces for hotspot sharing", true),
     HotspotTcpBound("Hotspot TCP listener bound; starting discovery beacon"),
     HotspotTcpBindFailed("Hotspot TCP listener could not bind", true),
     HotspotBeaconBound("Hotspot discovery UDP socket bound"),
     HotspotBeaconBindFailed("Hotspot discovery UDP socket could not bind", true),
     HotspotBeaconSent("Hotspot discovery UDP advertisement sent"),
     HotspotBeaconSendFailed("Hotspot discovery UDP advertisement could not be sent", true),
-    HotspotTcpAccepted("Hotspot received one local TCP connection; verifying peer"),
+    HotspotTcpAccepted("Local connection received; verifying the peer"),
     HotspotPeerRejected("Hotspot connection rejected: source or route changed", true),
     HotspotWaitExpired("Hotspot wait expired without a permitted TCP peer", true),
     HotspotCancelled("Hotspot wait cancelled; no transfer authorized", true),

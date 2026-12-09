@@ -21,13 +21,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** App-owned Android trust, ContentResolver and LAN-route boundary.
  *
- * Every native socket is created by a selected Wi-Fi/Ethernet Network's own
- * socket factory, and only after an explicit directly-connected private IPv4
- * route is verified. We DO NOT bind the process, touch hotspot/Wi-Fi config,
- * silently fall back to cellular/VPN, or use a DNS resolver.
- *
- * This strict first vertical may refuse Android-hotspot-host topology. Later
- * source-specific routing is a separate feature/physical feasibility gate.
+ * The ordinary client uses a selected Wi-Fi/Ethernet Network's socket factory.
+ * The explicit existing-hotspot fallback binds one private local address, never
+ * a known client interface. Neither route changes network configuration or trusts
+ * the peer on the strength of its address.
  */
 class AndroidGuestBridge(
     private val activity: Activity,
@@ -161,6 +158,29 @@ class AndroidGuestBridge(
         }
     }
 
+    private fun inspectHotspotRoute(peer: InetAddress?): HotspotSelection {
+        val unresolved = HotspotSelection.Unavailable(NearbyDiagnostic.HotspotClientInventoryUnresolved)
+        return try {
+            val manager = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val clients = manager.allNetworks.mapNotNull { network ->
+                val caps = manager.getNetworkCapabilities(network) ?: return unresolved
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return@mapNotNull null
+                val links = manager.getLinkProperties(network) ?: return unresolved
+                ClientNetworkBinding(links.interfaceName, links.linkAddresses.map { it.address }.toSet())
+            }
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList() ?: return unresolved
+            selectHotspotRoute(interfaces.map { iface ->
+                LocalInterface(
+                    iface.name.orEmpty(), iface.isUp && !iface.isLoopback && !iface.isVirtual && !iface.isPointToPoint,
+                    iface.interfaceAddresses.map { LocalAddress(it.address, it.networkPrefixLength.toInt()) },
+                )
+            }, clients, peer)
+        } catch (_: Exception) {
+            HotspotSelection.Unavailable(NearbyDiagnostic.HotspotInterfaceInspectionFailed)
+        }
+    }
+
     /** TCP ACCEPTOR, but TLS CLIENT and logical FILE SENDER. Nothing binds
      * until the owner explicitly selects the one-shot hotspot-host action.
      * Never trust the cellular default Network or an AP-dependent NetworkAgent.
@@ -175,49 +195,20 @@ class AndroidGuestBridge(
         // operation retains the more restrictive source check.
         val automaticPeer = peerText == "auto"
         val peer = if (automaticPeer) null else privateIPv4(peerText)
-        // Hotspot downstream is not exposed as an Android Wi-Fi Network on
-        // many OEMs. Select only a nonvirtual Wi-Fi AP interface whose
-        // actual InterfaceAddress prefix contains the explicit Linux peer.
+        // A downstream hotspot may not have its own Android Network. This
+        // fallback rules out ordinary clients; a remaining address is only a
+        // candidate on the hotspot the user says is already running.
         hotspotSelectionReached = true
-        val interfaces = try { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
-            catch (error: Exception) {
-                report(NearbyDiagnostic.HotspotInterfaceInspectionFailed)
-                throw error
+        val selected = when (val result = inspectHotspotRoute(peer)) {
+            is HotspotSelection.Candidate -> result
+            is HotspotSelection.Unavailable -> {
+                report(result.reason)
+                error(result.reason.label)
             }
-        val eligible = try { interfaces.filter { iface ->
-            val name = iface.name.orEmpty()
-            (name.startsWith("wlan") || name.startsWith("ap") ||
-                name.startsWith("swlan") || name.startsWith("tether")) &&
-                iface.isUp && !iface.isLoopback && !iface.isVirtual &&
-                !iface.isPointToPoint
-        }.flatMap { iface ->
-            iface.interfaceAddresses.mapNotNull { address ->
-                val local = address.address
-                val prefix = address.networkPrefixLength.toInt()
-                if (local !is java.net.Inet4Address || prefix !in 16..30 ||
-                    !local.isSiteLocalAddress || local == peer) null
-                else {
-                    val mask = (-1 shl (32 - prefix))
-                    val a = local.address.fold(0) { n, b -> (n shl 8) or (b.toInt() and 255) }
-                    val allowed = peer == null || ((a and mask) ==
-                        (peer.address.fold(0) { n, octet ->
-                            (n shl 8) or (octet.toInt() and 255)
-                        } and mask))
-                    if (allowed) local to prefix else null
-                }
-            }
-        }.distinct() } catch (error: Exception) {
-            report(NearbyDiagnostic.HotspotInterfaceInspectionFailed)
-            throw error
         }
-        if (eligible.size != 1) {
-            report(classifyHotspotInterfaceCount(eligible.size))
-            error("No unique, directly attached private hotspot Wi-Fi interface for this peer")
-        }
-        val (local, localPrefix) = eligible.single()
+        val (_, local, localPrefix) = selected.route
         report(NearbyDiagnostic.HotspotInterfaceSelected)
-        // Binding only this local address prevents an accidental WAN,
-        // wildcard, cellular, USB-forwarded or VPN listener.
+        // Do not listen on a wildcard or choose a different address on failure.
         val listener = ServerSocket()
         try {
             listener.reuseAddress = false
@@ -233,8 +224,7 @@ class AndroidGuestBridge(
                 check(activeListener == null && activeSocket == null && !cancelled.get())
                 activeListener = listener
             }
-            // Broadcast only via this bound local AP address. No cellular,
-            // VPN, generic default Network or all-interface listener.
+            // Direct the beacon only through this candidate local address.
             if (automaticPeer) {
                 val beacon = NearbyHotspotBeacon(local, localPrefix, port) { code, count ->
                     report(code, count)
@@ -270,13 +260,11 @@ class AndroidGuestBridge(
                     report(NearbyDiagnostic.HotspotPeerRejected)
                     error("Unexpected source or destination; guest rejected before TLS")
                 }
-                // The AP may disappear while the owner inspects their phone.
-                val stillLocal = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                    .any { it.isUp && !it.isLoopback &&
-                        it.interfaceAddresses.any { address -> address.address == local } }
-                if (!stillLocal) {
+                // A local address can move to another interface or become a
+                // client during the wait. Reconcile roles before passing the fd.
+                if (inspectHotspotRoute(peer) != selected) {
                     report(NearbyDiagnostic.HotspotPeerRejected)
-                    error("Hotspot-local interface disappeared")
+                    error("Local fallback route changed")
                 }
                 report(NearbyDiagnostic.HotspotTcpAccepted)
                 incomingSocket.soTimeout = 250

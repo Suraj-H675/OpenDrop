@@ -115,13 +115,15 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         ) == null, "truncated discovery rejected")
         requireTest(NearbyLocalWire.directedBroadcast(client, 24).hostAddress == "10.34.80.255",
             "correct private directed broadcast and no default route")
+        checkpoint = "hotspot-fallback-client-interface-ownership"
+        checkHotspotRouteInventory()
         checkpoint = "d150-safe-hotspot-stage-and-terminal-status-diagnostics"
         requireTest(classifyHotspotInterfaceCount(0) == NearbyDiagnostic.HotspotInterfaceMissing,
-            "missing AP route is explicit")
+            "missing fallback route is explicit")
         requireTest(classifyHotspotInterfaceCount(1) == NearbyDiagnostic.HotspotInterfaceSelected,
-            "exactly one AP route is selectable")
+            "exactly one candidate can be considered")
         requireTest(classifyHotspotInterfaceCount(2) == NearbyDiagnostic.HotspotInterfaceAmbiguous,
-            "multiple AP routes rejected")
+            "multiple fallback candidates rejected")
         requireTest(classifyBeaconException(false) == NearbyDiagnostic.HotspotBeaconBindFailed &&
             classifyBeaconException(true) == NearbyDiagnostic.HotspotBeaconSendFailed,
             "beacon bind and send failures separate")

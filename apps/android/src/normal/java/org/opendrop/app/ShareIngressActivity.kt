@@ -118,7 +118,7 @@ class ShareIngressActivity : Activity() {
                     }
                 },
                 onUnavailable = { message ->
-                    updateStatus("$message If your phone is hosting Wi-Fi, you can still share through the hotspot-local path.")
+                    updateStatus("$message If this phone is already hosting a hotspot, you can try the local fallback.")
                 }
             )
             discovery = newDiscovery
@@ -136,15 +136,15 @@ class ShareIngressActivity : Activity() {
             .filter { it.role == NearbyLocalWire.receiverListener }
             .distinctBy { it.address.hostAddress + ":" + it.port }
         if (candidates.isEmpty()) {
-            // The source-scoped socket adapter verifies that the phone really
-            // has ONE local AP interface. It refuses a Wi-Fi-client or
-            // cellular-default fallback without a Linux peer connection.
+            // Only offer the existing-hotspot fallback. A candidate address
+            // neither proves hotspot ownership nor authenticates the receiver.
             val title = if (recoveryId == null) "Share privately nearby" else "Recover result nearby"
             AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(
-                    "No LAN receiver is discoverable. If this phone is hosting a local Wi-Fi hotspot, " +
-                        "OpenDrop can briefly wait for one nearby receiver. It does not change your network. " +
+                    "No LAN receiver found. If this phone is already hosting a Wi-Fi hotspot, " +
+                        "OpenDrop can look for a local address and briefly wait for a receiver. " +
+                        "It cannot confirm or turn on your hotspot. " +
                         "Verify the ten-digit code on BOTH devices before sharing."
                 )
                 .setPositiveButton("Wait for nearby device") { _, _ ->
