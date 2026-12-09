@@ -155,7 +155,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         val owner = AndroidGuestBridge(activity, emptyList())
         requireTest(GuestNative.identitySelfTest(owner) == sha(spki),
             "real JNI Rust P256 signer and SPKI")
-        GuestNative.cancel()
+        owner.cancel()
 
         // A disposable emulator normally has no tethered Wi-Fi access point.
         // The production reverse mode must reject a private but unadvertised

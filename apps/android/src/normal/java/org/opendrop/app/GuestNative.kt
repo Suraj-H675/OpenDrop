@@ -39,7 +39,7 @@ class GuestNative private constructor() {
             port: Int,
         ): String
 
-        @JvmStatic external fun cancel(): Unit
+        @JvmStatic external fun cancelFor(bridge: AndroidGuestBridge): Unit
 
         /** Real JNI/Rust+AndroidKeyStore signature proof; never test-only key. */
         @JvmStatic external fun identitySelfTest(bridge: AndroidGuestBridge): String

@@ -97,7 +97,6 @@ class ShareIngressActivity : Activity() {
 
     private fun cancelTransfer() {
         bridge?.cancel()
-        runCatching { GuestNative.cancel() }
     }
 
     override fun onStart() {
@@ -256,14 +255,13 @@ class ShareIngressActivity : Activity() {
             } finally {
                 localBridge.cancel()
                 runOnUiThread {
+                    if (bridge !== localBridge) return@runOnUiThread
+                    bridge = null
                     sending = false
                     if (!isDestroyed) {
                         send.isEnabled = sources.isNotEmpty()
                         recover.isEnabled = true
                     }
-                }
-                bridge = null
-                if (foreground && !isFinishing && !isDestroyed) runOnUiThread {
                     if (foreground && !isFinishing && !isDestroyed) onStartDiscoveryAgain()
                 }
             }

@@ -17,52 +17,22 @@ use std::ffi::{c_char, CStr};
 use std::io::{self, Read};
 use std::net::TcpStream;
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
-// Exactly one foreground transfer/recovery operation per Android process.
-// A genuine Activity Cancel/onStop calls the JNI cancellation symbol, which
-// revokes Rust's per-session flag even when the Java Socket's fd was dup()ed.
-static ACTIVE: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+mod foreground;
+use foreground::{ForegroundSlot, Lease};
 
-struct ActiveSession(Arc<AtomicBool>);
-impl ActiveSession {
-    fn begin() -> Result<Self> {
-        let mut state = ACTIVE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .map_err(|_| SendError::Protocol("Android session lock"))?;
-        if state.is_some() {
-            return Err(SendError::Protocol(
-                "another guest operation is still active",
-            ));
-        }
-        let active = Arc::new(AtomicBool::new(true));
-        *state = Some(active.clone());
-        Ok(Self(active))
-    }
-}
-impl Drop for ActiveSession {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-        if let Ok(mut state) = ACTIVE.get_or_init(|| Mutex::new(None)).lock() {
-            if state
-                .as_ref()
-                .is_some_and(|value| Arc::ptr_eq(value, &self.0))
-            {
-                *state = None;
-            }
-        }
-    }
-}
+static ACTIVE: ForegroundSlot<GlobalRef> = ForegroundSlot::new();
 
+// A local and a global JNI reference need not have the same pointer value.
 #[no_mangle]
-pub extern "system" fn Java_org_opendrop_app_GuestNative_cancel(_env: JNIEnv, _receiver: JClass) {
-    if let Ok(state) = ACTIVE.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some(active) = state.as_ref() {
-            active.store(false, Ordering::Release);
-        }
-    }
+pub extern "system" fn Java_org_opendrop_app_GuestNative_cancelFor(
+    env: JNIEnv,
+    _receiver: JClass,
+    bridge: JObject,
+) {
+    ACTIVE.stop_if_owner(|owner| env.is_same_object(owner.as_obj(), &bridge).unwrap_or(false));
 }
 
 #[derive(Clone)]
@@ -82,6 +52,27 @@ impl AndroidPort {
                 .new_global_ref(bridge)
                 .map_err(|_| SendError::Protocol("JNI bridge unavailable"))?,
         })
+    }
+
+    fn claim_foreground(&self, env: &mut JNIEnv) -> Result<Lease<'static, GlobalRef>> {
+        let lease = ACTIVE
+            .claim(self.bridge.clone())
+            .ok_or(SendError::Protocol(
+                "another guest operation is active or its slot is unavailable",
+            ))?;
+        // Register first, then read the bridge's sticky stop. Cancellation before
+        // registration is observed here; cancellation after it revokes this lease.
+        let stopped = env
+            .call_method(self.bridge.as_obj(), "isCancelled", "()Z", &[])
+            .and_then(|value| value.z())
+            .map_err(|_| {
+                let _ = env.exception_clear();
+                SendError::Protocol("Android foreground state unavailable")
+            })?;
+        if stopped {
+            return Err(SendError::Cancelled);
+        }
+        Ok(lease)
     }
 
     fn bytes(&self, method: &str, argument: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -587,7 +578,8 @@ fn jni_send_one(
     reverse_tcp: bool,
 ) -> jstring {
     let result = (|| -> Result<String> {
-        let active = ActiveSession::begin()?;
+        let bridge = AndroidPort::new(&mut env, bridge)?;
+        let active = bridge.claim_foreground(&mut env)?;
         let name: String = env
             .get_string(&name)
             .map_err(|_| SendError::Protocol("JNI file name"))?
@@ -596,7 +588,6 @@ fn jni_send_one(
             .get_string(&host)
             .map_err(|_| SendError::Protocol("JNI host"))?
             .into();
-        let bridge = AndroidPort::new(&mut env, bridge)?;
         send_one(
             &bridge,
             index,
@@ -604,7 +595,7 @@ fn jni_send_one(
             declared_size,
             &host,
             port,
-            active.0.clone(),
+            Arc::clone(&active.active),
             reverse_tcp,
         )
     })();
@@ -644,7 +635,8 @@ fn jni_recover_one(
     reverse_tcp: bool,
 ) -> jstring {
     let result = (|| -> Result<String> {
-        let active = ActiveSession::begin()?;
+        let bridge = AndroidPort::new(&mut env, bridge)?;
+        let active = bridge.claim_foreground(&mut env)?;
         let id: String = env
             .get_string(&id)
             .map_err(|_| SendError::Protocol("JNI recovery ID"))?
@@ -653,8 +645,14 @@ fn jni_recover_one(
             .get_string(&host)
             .map_err(|_| SendError::Protocol("JNI host"))?
             .into();
-        let bridge = AndroidPort::new(&mut env, bridge)?;
-        recover_one(&bridge, &id, &host, port, active.0.clone(), reverse_tcp)
+        recover_one(
+            &bridge,
+            &id,
+            &host,
+            port,
+            Arc::clone(&active.active),
+            reverse_tcp,
+        )
     })();
     reply(&mut env, result)
 }

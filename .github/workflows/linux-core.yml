@@ -63,3 +63,13 @@ jobs:
           test_name=tests::saturated_local_traffic_does_not_mask_remote_evidence_or_owner_stop
           "$binary" --exact "$test_name" --format pretty --color never | tee "$binary.log"
           grep -Fx "test $test_name ... ok" "$binary.log" > /dev/null
+
+      - name: Check Android foreground cancellation ownership without a device
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/opendrop-foreground-owner"
+          rustc --edition=2021 --test crates/opendrop-android-sender/src/android_jni/foreground.rs -o "$binary"
+          case_name=tests::late_stop_never_revokes_another_owner_or_releases_a_live_lease
+          "$binary" --exact "$case_name" --format pretty --color never | tee "$binary.log"
+          grep -Fx "test $case_name ... ok" "$binary.log" > /dev/null

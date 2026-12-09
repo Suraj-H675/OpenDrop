@@ -45,6 +45,8 @@ class AndroidGuestBridge(
     @Volatile private var sourceStream: InputStream? = null
     @Volatile private var hotspotSelectionReached = false
 
+    fun isCancelled(): Boolean = cancelled.get()
+
     fun reachedHotspotSelection(): Boolean = hotspotSelectionReached
 
     private fun report(code: NearbyDiagnostic, count: Int = 0) {
@@ -351,10 +353,16 @@ class AndroidGuestBridge(
     }
 
     fun cancel() {
-        if (hotspotSelectionReached && activeListener != null && !cancelled.get()) {
+        val wasStopped = cancelled.getAndSet(true)
+        // Native I/O may own a duplicated descriptor. Revoke only this bridge's worker.
+        try {
+            GuestNative.cancelFor(this)
+        } catch (_: LinkageError) {
+            // Loading the engine may already have failed. Still close the Java resources.
+        }
+        if (!wasStopped && hotspotSelectionReached && activeListener != null) {
             report(NearbyDiagnostic.HotspotCancelled)
         }
-        cancelled.set(true)
         // Close the blocking acceptor BEFORE waiting on the monitor. A
         // stalled connect/source reader cannot delay cancellation of it.
         runCatching { activeListener?.close() }
