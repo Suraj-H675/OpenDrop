@@ -37,52 +37,13 @@ const MAX_TRANSFER_FRAMES: usize = 131_072;
 type TlsTransport = StreamOwned<ServerConnection, TcpStream>;
 #[cfg(all(test, feature = "hosted-guest-fixture", debug_assertions))]
 mod d148_netns_fixture;
+mod frame_deadline;
 mod guest_runtime;
 mod nearby_lan;
 mod reverse_tcp;
+use frame_deadline::FrameDeadlineReader;
 use guest_runtime::{GuestConfig, GuestOfferRequest, GuestSasRequest};
 use reverse_tcp::DirectWifiRoute;
-
-/// Per-frame budget independent of fragmented reads, temporary OS socket
-/// timeouts or peer-controlled chunk boundaries. The underlying socket has
-/// a short read timeout so a shutdown or failed TLS channel is noticed.
-struct FrameDeadlineReader<'a, R: Read> {
-    input: &'a mut R,
-    started: Instant,
-    limit: Duration,
-    running: &'a AtomicBool,
-    session_active: Option<&'a AtomicBool>,
-}
-impl<R: Read> Read for FrameDeadlineReader<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if !self.running.load(Ordering::Acquire)
-                || self
-                    .session_active
-                    .is_some_and(|session| !session.load(Ordering::Acquire))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "receiver stopping or guest session revoked",
-                ));
-            }
-            if self.started.elapsed() >= self.limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "frame read deadline",
-                ));
-            }
-            match self.input.read(bytes) {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) => {}
-                result => return result,
-            }
-        }
-    }
-}
 
 extern "C" {
     fn opendrop_qt_foreground_start() -> i32;
@@ -1192,32 +1153,40 @@ mod tests {
     }
 
     #[test]
-    fn revoked_guest_frame_reader_rejects_bytes_before_dispatch_or_stage() {
-        let mut encoded = Cursor::new(vec![1u8, 32, 0, 0, 0, 1, 0x7f]);
+    fn stopped_frame_read_is_terminal_before_wire_dispatch() {
+        let encoded = vec![1u8, 32, 0, 0, 0, 1, 0x7f];
+        for (running, guest_active) in [(true, Some(false)), (false, Some(true)), (false, None)] {
+            let running = AtomicBool::new(running);
+            let guest_active = guest_active.map(AtomicBool::new);
+            let mut source = Cursor::new(&encoded);
+            let mut reader = FrameDeadlineReader {
+                input: &mut source,
+                started: Instant::now(),
+                limit: FRAME_LIMIT,
+                running: &running,
+                session_active: guest_active.as_ref(),
+            };
+            // If this becomes Interrupted, read_exact inside Frame::read_from
+            // would spin. Fail here before exercising that standard-library loop.
+            assert_eq!(
+                reader.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+            assert!(
+                matches!(Frame::read_from(&mut reader), Err(opendrop_core::Error::Io(ref e)) if e.kind() == io::ErrorKind::ConnectionAborted)
+            );
+            assert_eq!(source.position(), 0);
+        }
         let running = AtomicBool::new(true);
-        let guest_active = AtomicBool::new(false);
+        let mut source = Cursor::new(&encoded);
         let mut reader = FrameDeadlineReader {
-            input: &mut encoded,
-            started: Instant::now(),
-            limit: FRAME_LIMIT,
-            running: &running,
-            session_active: Some(&guest_active),
-        };
-        let mut output = [0u8; 1];
-        assert_eq!(
-            reader.read(&mut output).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert_eq!(encoded.position(), 0);
-        let mut normal = Cursor::new(vec![1u8]);
-        let mut paired_reader = FrameDeadlineReader {
-            input: &mut normal,
+            input: &mut source,
             started: Instant::now(),
             limit: FRAME_LIMIT,
             running: &running,
             session_active: None,
         };
-        assert_eq!(paired_reader.read(&mut output).unwrap(), 1);
+        assert!(matches!(Frame::read_from(&mut reader), Ok(Frame::Data(data)) if data == [0x7f]));
     }
 
     #[test]

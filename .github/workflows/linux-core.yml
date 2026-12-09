@@ -73,3 +73,18 @@ jobs:
           case_name=tests::late_stop_never_revokes_another_owner_or_releases_a_live_lease
           "$binary" --exact "$case_name" --format pretty --color never | tee "$binary.log"
           grep -Fx "test $case_name ... ok" "$binary.log" > /dev/null
+
+      - name: Check Linux receiver stop during a partial frame without a device
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/opendrop-frame-deadline"
+          rustc --edition=2021 --test apps/linux/receiver/src/runtime/frame_deadline.rs -o "$binary"
+          cases=(
+            tests::owner_stop_during_partial_exact_read_returns_on_the_next_poll
+            tests::real_io_interrupt_retries_and_transport_error_is_not_relabelled
+          )
+          "$binary" --exact "${cases[@]}" --format pretty --color never | tee "$binary.log"
+          for case_name in "${cases[@]}"; do
+            grep -Fx "test $case_name ... ok" "$binary.log" > /dev/null
+          done
