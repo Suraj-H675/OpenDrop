@@ -1,7 +1,10 @@
 package org.opendrop.app
 
+import android.content.ContentUris
 import android.content.Context
+import android.os.Bundle
 import android.os.Process
+import android.provider.MediaStore
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -12,6 +15,30 @@ import java.util.UUID
 private const val WITNESS = "downloads-restart-instrumentation-v1"
 private fun payload(index: Int) = ByteArray(4096 + index) { (it * 17 + index).toByte() }
 private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+// Tell CI which invariant was absent without logging row IDs, paths or content.
+private fun captureFailure(app: Context, id: Long, name: String): Nothing {
+    val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+    val uri = ContentUris.withAppendedId(MediaStore.Downloads.getContentUri(volume), id)
+    val columns = arrayOf("volume_name", "owner_package_name", "relative_path", "_display_name",
+        "mime_type", "is_pending", "is_trashed", "generation_added", "generation_modified")
+    val args = Bundle().apply {
+        putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+        putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+    }
+    val reason = app.contentResolver.query(uri, columns, args, null)?.use { row ->
+        if (!row.moveToFirst()) return@use "row absent"
+        columns.indices.firstOrNull { row.isNull(it) }?.let { return@use "null " + columns[it] }
+        val expected = listOf(volume, app.packageName, "Download/OpenDrop/", name, "text/plain")
+        expected.indices.firstOrNull { row.getString(it) != expected[it] }?.let { return@use "wrong " + columns[it] }
+        when {
+            row.getInt(5) != 1 || row.getInt(6) != 0 -> "pending/trash flags"
+            row.getLong(7) <= 0 || row.getLong(8) < row.getLong(7) -> "row generations"
+            else -> "provider version, duplicates or transient metadata"
+        }
+    } ?: "provider unavailable"
+    throw AssertionError("pending identity: " + reason)
+}
 
 internal fun prepareDownloadsRestart(app: Context) {
     val saved = File(app.filesDir, WITNESS)
@@ -24,7 +51,8 @@ internal fun prepareDownloadsRestart(app: Context) {
         val bytes = payload(i)
         val name = "OpenDrop-Restart-${UUID.randomUUID()}.txt"
         val lease = destination.stage(name, "text/plain", bytes.size.toLong(), hash(bytes), bytes.inputStream())
-        val captured = checkNotNull(inspector.capture(lease, name, "text/plain"))
+        val captured = inspector.capture(lease, name, "text/plain")
+            ?: captureFailure(app, lease.locator.id, name)
         if (i == 1) lease.exposeAfterJournalIntent()
         captured
     }
@@ -69,13 +97,15 @@ internal fun verifyDownloadsRestart(app: Context) {
         val digest = hash(bytes)
         val expected = if (i == 0) DownloadsReconciler.Observation.MATCHED_PENDING
             else DownloadsReconciler.Observation.MATCHED_VISIBLE
-        check(inspector.observe(identity, count, digest) == expected)
+        if (inspector.observe(identity, count, digest) != expected)
+            throw AssertionError("restart visibility/bytes mismatch for row $i")
         check(inspector.observe(identity.copy(providerVersion = identity.providerVersion + "-wrong"), count, digest) == null)
         check(inspector.observe(identity.copy(generationAdded = identity.generationAdded + 1), count, digest) == null)
         check(inspector.observe(identity.copy(name = "not-the-original.txt"), count, digest) == null)
         check(inspector.observe(identity, count + 1L, digest) == null)
         check(inspector.observe(identity, count, digest.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }) == null)
         // Wrong evidence has no authority to alter visibility or the stored bytes.
-        check(inspector.observe(identity, count, digest) == expected)
+        if (inspector.observe(identity, count, digest) != expected)
+            throw AssertionError("restart visibility/bytes mismatch for row $i")
     }
 }

@@ -77,12 +77,27 @@ class DownloadsReconcilerTest {
         val identity = checkNotNull(capture(reconciler))
         val row = provider.current!!
         for (wrong in listOf(null, row.copy(owner = "other.app"), row.copy(trashed = true),
-            row.copy(path = "Download/elsewhere/"), row.copy(bytes = 1),
+            row.copy(path = "Download/elsewhere/"), row.copy(pending = false, indexedSize = 1),
             row.copy(locator = locator.copy(id = 124)))) {
             provider.current = wrong
             assertNull(reconciler.observe(identity, bytes.size.toLong(), digest))
         }
         assertEquals(0, provider.opens)
+    }
+
+    @Test fun pendingSizeComesFromTheStoredBytesNotAnUnscannedColumn() {
+        val provider = Fake()
+        val reconciler = DownloadsReconciler(provider)
+        val row = provider.current!!
+        for (unindexed in listOf(null, 0L)) {
+            provider.current = row.copy(indexedSize = unindexed)
+            val identity = checkNotNull(capture(reconciler))
+            assertEquals(DownloadsReconciler.Observation.MATCHED_PENDING,
+                reconciler.observe(identity, bytes.size.toLong(), digest))
+            assertNull(reconciler.observe(identity, bytes.size.toLong() + 1, digest))
+            provider.current = row.copy(indexedSize = unindexed, pending = false)
+            assertNull(reconciler.observe(identity, bytes.size.toLong(), digest))
+        }
     }
 
     @Test fun exactLengthAndDigestAreBothRequired() {

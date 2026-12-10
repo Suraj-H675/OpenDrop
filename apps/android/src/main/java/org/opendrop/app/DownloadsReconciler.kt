@@ -39,7 +39,7 @@ internal class DownloadsReconciler(private val provider: Provider) {
         val mime: String,
         val pending: Boolean,
         val trashed: Boolean,
-        val bytes: Long,
+        val indexedSize: Long?,
     )
 
     internal interface Provider {
@@ -86,7 +86,10 @@ internal class DownloadsReconciler(private val provider: Provider) {
             if (provider.version() != identity.providerVersion) return@observeSafely null
             val before = provider.row(locator) ?: return@observeSafely null
             if (!matches(before, locator, identity.name, identity.mime) ||
-                before.generationAdded != identity.generationAdded || before.bytes != bytes ||
+                before.generationAdded != identity.generationAdded ||
+                // MediaStore indexes file length on publication. A pending
+                // item may have no indexed size; never infer its byte length.
+                (!before.pending && before.indexedSize != bytes) ||
                 provider.version() != identity.providerVersion) return@observeSafely null
             val actual = provider.open(locator)?.use { hashExact(it, bytes) } ?: return@observeSafely null
             // Re-read full row, including pending/trash state and modified generation.
@@ -147,13 +150,14 @@ internal class DownloadsReconciler(private val provider: Provider) {
                 putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
             }
             return resolver.query(uri, columns, args, null)?.use { cursor ->
-                if (!cursor.moveToFirst() || columns.indices.any { cursor.isNull(it) }) return@use null
+                if (!cursor.moveToFirst() || (0 until columns.lastIndex).any { cursor.isNull(it) }) return@use null
                 val pending = cursor.getInt(8)
                 val trashed = cursor.getInt(9)
                 if (pending !in 0..1 || trashed !in 0..1) return@use null
                 val row = Row(DownloadsDestination.LocalRowLocator(cursor.getString(1), cursor.getLong(0)),
                     cursor.getLong(2), cursor.getLong(3), cursor.getString(4), cursor.getString(5),
-                    cursor.getString(6), cursor.getString(7), pending == 1, trashed == 1, cursor.getLong(10))
+                    cursor.getString(6), cursor.getString(7), pending == 1, trashed == 1,
+                    if (cursor.isNull(10)) null else cursor.getLong(10))
                 if (cursor.moveToNext()) null else row
             }
         }
