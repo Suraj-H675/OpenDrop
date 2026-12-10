@@ -1,7 +1,7 @@
 //! Read-only app-private Android receive object observation. The receiver
 //! journal decides visibility; directory entries cannot grant it.
 use opendrop_core::{journal::FileOffer, wire::MAX_FILE};
-use rustix::fs::{openat, Mode, OFlags};
+use rustix::fs::{fcntl_getfl, openat, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
@@ -17,6 +17,16 @@ fn denied() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "invalid OpenDrop receive object",
     )
+}
+
+fn check_read_only(file: &File) -> io::Result<()> {
+    // Bionic's fcntl is available at the app's native minimum SDK. The
+    // Android Java Os.fcntlInt wrapper cannot be used below API 30.
+    let flags = fcntl_getfl(file)?;
+    if flags & OFlags::ACCMODE != OFlags::RDONLY || flags.contains(OFlags::PATH) {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 fn check_directory(dir: &File, private: bool) -> io::Result<()> {
@@ -82,6 +92,7 @@ impl ReceivedStorage {
             Mode::empty(),
         )?
         .into();
+        check_read_only(&file)?;
         let meta = file.metadata()?;
         if !meta.is_file()
             || meta.uid() != rustix::process::geteuid().as_raw()
@@ -213,6 +224,23 @@ mod tests {
             result.read_to_end(&mut actual).unwrap();
             assert_eq!(actual, bytes);
             assert!(result.write_all(b"invalid").is_err());
+        }
+    }
+
+    #[test]
+    fn cannot_hand_off_a_writable_or_path_only_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("descriptor-fixture");
+        fs::write(&file, b"fixture").unwrap();
+        assert!(check_read_only(&File::open(&file).unwrap()).is_ok());
+        for flags in [OFlags::WRONLY, OFlags::RDWR, OFlags::PATH] {
+            let descriptor: File = rustix::fs::open(&file, flags, Mode::empty())
+                .unwrap()
+                .into();
+            assert_eq!(
+                check_read_only(&descriptor).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
         }
     }
 

@@ -2,10 +2,12 @@ package org.opendrop.app
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -87,7 +89,14 @@ internal object ReceivedFilesProviderChecks {
         fun uri(id: String) = DocumentsContract.buildDocumentUri(authority, id)
         fun read(id: String): ByteArray =
             ParcelFileDescriptor.AutoCloseInputStream(checkNotNull(resolver.openFileDescriptor(uri(id), "r")))
-                .use { it.readBytes() }
+                .use {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        val flags = Os.fcntlInt(it.fd, OsConstants.F_GETFL, 0)
+                        requireCheck(flags and OsConstants.O_ACCMODE == OsConstants.O_RDONLY,
+                            "actual handed-off descriptor is read-only")
+                    }
+                    it.readBytes()
+                }
         fun refused(id: String, mode: String, signal: CancellationSignal? = null): Boolean =
             runCatching { resolver.openFileDescriptor(uri(id), mode, signal)?.use { true } ?: false }
                 .getOrDefault(false).not()

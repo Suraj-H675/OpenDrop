@@ -63,12 +63,12 @@ internal abstract class ReceivedFilesProvider : DocumentsProvider() {
         val descriptor = catalog.openVerifiedReadOnly(expected, signal)
         var handedOff = false
         try {
-            // Prevent an erroneous catalog adapter from giving Files a write
-            // grant or a stream that cannot represent the verified local file.
+            // Native catalog validates the actual descriptor's access mode
+            // before handing it to Kotlin (including on Android API 26–29).
+            // Recheck the regular-file, byte-count and offset contract here.
             val fd = descriptor.fileDescriptor
             val status = Os.fstat(fd)
-            if (Os.fcntlInt(fd, OsConstants.F_GETFL, 0) and OsConstants.O_ACCMODE != OsConstants.O_RDONLY ||
-                !OsConstants.S_ISREG(status.st_mode) || status.st_size != expected.sizeBytes ||
+            if (!OsConstants.S_ISREG(status.st_mode) || status.st_size != expected.sizeBytes ||
                 Os.lseek(fd, 0, OsConstants.SEEK_CUR) != 0L
             ) throw unavailable()
             signal?.throwIfCanceled()
