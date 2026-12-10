@@ -54,7 +54,7 @@ jobs:
             grep -Fx "test $case_name ... ok" "$report" > /dev/null
           done
 
-      - name: Check Android receipt outcomes and foreground source preparation without a device
+      - name: Check Android receipt outcomes and foreground cancellation without a device
         shell: bash
         run: |
           set -euo pipefail
@@ -64,6 +64,10 @@ jobs:
             sender::tests::foreground_prehash_stops_before_open_between_chunks_and_at_eof
             sender::tests::foreground_prehash_classifies_only_the_explicit_owner_stop
             sender::tests::foreground_prehash_settles_owner_after_source_cleanup
+            sender::tests::owner_stop_terminates_partial_exact_read_without_retry
+            sender::tests::owner_stop_terminates_write_all_without_retry
+            sender::tests::end_attempt_failure_is_uncertain_but_stop_before_end_is_cancelled
+            sender::tests::genuine_interrupted_retries_and_transport_errors_are_not_owner_stop
           )
           report="$RUNNER_TEMP/opendrop-receipt-outcomes.txt"
           cargo test --locked -p opendrop-android-sender --lib -- --exact "${cases[@]}" --color never --format pretty | tee "$report"

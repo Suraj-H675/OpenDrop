@@ -43,6 +43,34 @@ fn check_active(active: &AtomicBool, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("foreground transport stopped by its owner")]
+struct OwnerStop;
+
+fn stopped_transport() -> io::Error {
+    // read_exact and write_all retry Interrupted; this owner will not resume.
+    io::Error::new(io::ErrorKind::ConnectionAborted, OwnerStop)
+}
+
+fn transport_error(error: io::Error) -> SendError {
+    if is_owner_stop(&error) {
+        SendError::Cancelled
+    } else {
+        error.into()
+    }
+}
+
+fn is_owner_stop(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<OwnerStop>())
+}
+
+fn wire_error(error: opendrop_core::Error) -> SendError {
+    match error {
+        opendrop_core::Error::Io(ref io) if is_owner_stop(io) => SendError::Cancelled,
+        other => other.into(),
+    }
+}
+
 /// A per-operation deadline that survives short socket timeouts and
 /// fragmentation; the Android transport must configure 250ms SO_RCVTIMEO.
 pub(crate) struct DeadlineIo<'a, T> {
@@ -55,7 +83,7 @@ impl<T: Read> Read for DeadlineIo<'_, T> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         loop {
             if !self.active.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(stopped_transport());
             }
             if Instant::now() >= self.deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "read deadline"));
@@ -76,7 +104,7 @@ impl<T: Write> Write for DeadlineIo<'_, T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
             if !self.active.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(stopped_transport());
             }
             if Instant::now() >= self.deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "write deadline"));
@@ -92,6 +120,8 @@ impl<T: Write> Write for DeadlineIo<'_, T> {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
+        // Pass through the underlying flush result. In particular, do not
+        // synthesize cancellation after buffered protocol bytes were accepted.
         self.inner.flush()
     }
 }
@@ -107,11 +137,13 @@ fn write_control<T: Read + Write>(
     value: Control,
     active: &AtomicBool,
 ) -> Result<()> {
-    Frame::Control(value).write_to(&mut DeadlineIo {
-        inner: tls,
-        deadline: deadline(FRAME_LIMIT)?,
-        active,
-    })?;
+    Frame::Control(value)
+        .write_to(&mut DeadlineIo {
+            inner: tls,
+            deadline: deadline(FRAME_LIMIT)?,
+            active,
+        })
+        .map_err(wire_error)?;
     tls.flush()?;
     Ok(())
 }
@@ -121,11 +153,25 @@ fn read_frame<T: Read + Write>(
     active: &AtomicBool,
     limit: Duration,
 ) -> Result<Frame> {
-    Ok(Frame::read_from(&mut DeadlineIo {
+    Frame::read_from(&mut DeadlineIo {
         inner: tls,
         deadline: deadline(limit)?,
         active,
-    })?)
+    })
+    .map_err(wire_error)
+}
+
+// Before entering the End operation a stopped attempt is known not to
+// have sent End. Once attempted, a short write or failed flush cannot prove
+// whether the receiver got the frame; only exact receipt recovery is safe.
+fn finish_with_receipt<R>(
+    active: &AtomicBool,
+    send_end_and_read_reply: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    if !active.load(Ordering::Acquire) {
+        return Err(SendError::Cancelled);
+    }
+    send_end_and_read_reply().map_err(|_| SendError::UncertainCompletion)
 }
 
 /// Stream a URI twice rather than loading it. A provider may change or
@@ -275,7 +321,8 @@ pub fn connect_guest<T: Read + Write>(
         deadline: started,
         active: active.as_ref(),
     }
-    .write_all(&client.encoded())?;
+    .write_all(&client.encoded())
+    .map_err(transport_error)?;
     stream.flush()?;
     let mut bytes = [0u8; HELLO_LEN];
     DeadlineIo {
@@ -283,7 +330,8 @@ pub fn connect_guest<T: Read + Write>(
         deadline: started,
         active: active.as_ref(),
     }
-    .read_exact(&mut bytes)?;
+    .read_exact(&mut bytes)
+    .map_err(transport_error)?;
     let server = GuestHello::parse(&bytes)?;
     let receiver_spki = server.public_key().clone();
     let receiver_device = server.device_id().clone();
@@ -317,6 +365,7 @@ pub fn connect_guest<T: Read + Write>(
                     error.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) => {}
+            Err(error) if is_owner_stop(&error) => return Err(SendError::Cancelled),
             Err(_) => return Err(SendError::Protocol("strict mutual raw-key TLS failed")),
         }
     }
@@ -386,7 +435,8 @@ fn finish_sas<T: Read + Write>(
         deadline: deadline(PAIRING_DEADLINE)?,
         active: active.as_ref(),
     }
-    .write_all(outgoing.encoded())?;
+    .write_all(outgoing.encoded())
+    .map_err(transport_error)?;
     tls.flush()?;
     let mut input = [0u8; CONFIRM_LEN];
     DeadlineIo {
@@ -394,7 +444,8 @@ fn finish_sas<T: Read + Write>(
         deadline: deadline(PAIRING_DEADLINE)?,
         active: active.as_ref(),
     }
-    .read_exact(&mut input)?;
+    .read_exact(&mut input)
+    .map_err(transport_error)?;
     let peer = GuestConfirmation::parse(&input)?;
     let verified = approved.verify_peer_then_finish(&peer)?;
     if !verified.is_active()
@@ -465,11 +516,13 @@ impl<T: Read + Write> AuthenticatedSender<T> {
                 return Err(SendError::Protocol("source mutated after prehash"));
             }
             hash.update(&buffer[..len]);
-            Frame::Data(buffer[..len].to_vec()).write_to(&mut DeadlineIo {
-                inner: &mut self.tls,
-                deadline,
-                active,
-            })?;
+            Frame::Data(buffer[..len].to_vec())
+                .write_to(&mut DeadlineIo {
+                    inner: &mut self.tls,
+                    deadline,
+                    active,
+                })
+                .map_err(wire_error)?;
         }
         if count != offered.file_offer().bytes
             || hex_sha(&hash.finalize()) != offered.file_offer().sha256.as_str()
@@ -478,9 +531,10 @@ impl<T: Read + Write> AuthenticatedSender<T> {
                 "source hash/length changed during streaming",
             ));
         }
-        write_control(&mut self.tls, Control::End(offered.id().clone()), active)?;
-        let reply = read_frame(&mut self.tls, active, COMPLETE_LIMIT)
-            .map_err(|_| SendError::UncertainCompletion)?;
+        let reply = finish_with_receipt(active, || {
+            write_control(&mut self.tls, Control::End(offered.id().clone()), active)?;
+            read_frame(&mut self.tls, active, COMPLETE_LIMIT)
+        })?;
         match reply {
             Frame::Control(Control::Complete(receipt))
                 if self.verified.is_active()
@@ -669,6 +723,173 @@ mod tests {
         ));
     }
 
+    // Bound the standard helpers themselves. If DeadlineIo regresses to
+    // Interrupted, fail immediately rather than spinning until a timeout.
+    struct BoundedPolls<T> {
+        inner: T,
+        polls: usize,
+    }
+
+    impl<T> BoundedPolls<T> {
+        fn poll(&mut self) {
+            self.polls += 1;
+            assert!(self.polls <= 2, "exact I/O retried a terminal stop");
+        }
+    }
+
+    impl<T: Read> Read for BoundedPolls<T> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.poll();
+            self.inner.read(bytes)
+        }
+    }
+
+    impl<T: Write> Write for BoundedPolls<T> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.poll();
+            self.inner.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    struct StopAfterProgress<'a>(&'a AtomicBool);
+
+    impl Read for StopAfterProgress<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert!(self.0.swap(false, Ordering::AcqRel));
+            bytes[0] = 0x42;
+            Ok(1)
+        }
+    }
+
+    impl Write for StopAfterProgress<'_> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            assert!(self.0.swap(false, Ordering::AcqRel));
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn bounded<'a, T>(inner: &'a mut T, active: &'a AtomicBool) -> BoundedPolls<DeadlineIo<'a, T>> {
+        BoundedPolls {
+            inner: DeadlineIo {
+                inner,
+                deadline: deadline(Duration::from_secs(30)).unwrap(),
+                active,
+            },
+            polls: 0,
+        }
+    }
+
+    #[test]
+    fn owner_stop_terminates_partial_exact_read_without_retry() {
+        let active = AtomicBool::new(true);
+        let mut stream = StopAfterProgress(&active);
+        let mut io = bounded(&mut stream, &active);
+        let error = io.read_exact(&mut [0; 2]).unwrap_err();
+        assert_eq!(io.polls, 2);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(matches!(transport_error(error), SendError::Cancelled));
+    }
+
+    #[test]
+    fn owner_stop_terminates_write_all_without_retry() {
+        let active = AtomicBool::new(true);
+        let mut stream = StopAfterProgress(&active);
+        let mut io = bounded(&mut stream, &active);
+        let error = io.write_all(&[1, 2]).unwrap_err();
+        assert_eq!(io.polls, 2);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(matches!(wire_error(error.into()), SendError::Cancelled));
+    }
+
+    struct InterruptThen {
+        attempts: u8,
+        final_error: Option<io::ErrorKind>,
+    }
+
+    impl InterruptThen {
+        fn progress(&mut self, len: usize) -> io::Result<usize> {
+            self.attempts += 1;
+            if self.attempts == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match self.final_error {
+                Some(kind) => Err(kind.into()),
+                None => Ok(len),
+            }
+        }
+    }
+
+    impl Read for InterruptThen {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.progress(bytes.len())
+        }
+    }
+
+    impl Write for InterruptThen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.progress(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn genuine_interrupted_retries_and_transport_errors_are_not_owner_stop() {
+        let active = AtomicBool::new(true);
+        for final_error in [None, Some(io::ErrorKind::ConnectionAborted)] {
+            let mut reader = InterruptThen {
+                attempts: 0,
+                final_error,
+            };
+            let mut writer = InterruptThen {
+                attempts: 0,
+                final_error,
+            };
+            let mut read = bounded(&mut reader, &active);
+            let mut write = bounded(&mut writer, &active);
+            let read_result = read.read_exact(&mut [0; 2]);
+            let write_result = write.write_all(&[1, 2]);
+            assert_eq!((read.polls, write.polls), (2, 2));
+            if let Some(kind) = final_error {
+                assert!(matches!(transport_error(read_result.unwrap_err()),
+                    SendError::Io(error) if error.kind() == kind));
+                assert!(matches!(wire_error(write_result.unwrap_err().into()),
+                    SendError::Core(opendrop_core::Error::Io(error)) if error.kind() == kind));
+            } else {
+                read_result.unwrap();
+                write_result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn end_attempt_failure_is_uncertain_but_stop_before_end_is_cancelled() {
+        let active = AtomicBool::new(false);
+        let mut stream = StopAfterProgress(&active);
+        assert!(matches!(
+            finish_with_receipt(&active, || panic!("End attempted after a known stop")),
+            Err::<(), _>(SendError::Cancelled)
+        ));
+
+        active.store(true, Ordering::Release);
+        let mut io = bounded(&mut stream, &active);
+        assert!(matches!(
+            finish_with_receipt(&active, || io.write_all(&[1, 2]).map_err(transport_error)),
+            Err::<(), _>(SendError::UncertainCompletion)
+        ));
+        assert_eq!(io.polls, 2);
+    }
+
     #[test]
     fn cancelled_transport_does_not_read_any_more_bytes() {
         let live = AtomicBool::new(false);
@@ -680,7 +901,7 @@ mod tests {
         };
         assert_eq!(
             guarded.read(&mut [0; 4]).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
+            io::ErrorKind::ConnectionAborted
         );
         assert_eq!(underlying.position(), 0);
     }
