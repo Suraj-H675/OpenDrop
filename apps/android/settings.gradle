@@ -3,6 +3,17 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
+        // The Portal can generate a different POM for this same coordinate.
+        // Resolve the Kotlin team's published marker from the repository
+        // whose bytes match the existing verification pin; do not fall back.
+        exclusiveContent {
+            forRepository {
+                mavenCentral { name = 'verifiedKotlinAndroidMarker' }
+            }
+            filter {
+                includeModule('org.jetbrains.kotlin.android', 'org.jetbrains.kotlin.android.gradle.plugin')
+            }
+        }
     }
 }
 
