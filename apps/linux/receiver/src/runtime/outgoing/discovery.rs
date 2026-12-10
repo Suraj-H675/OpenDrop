@@ -1,0 +1,367 @@
+//! Passive bounded observation: no packet or timeout can pick a recipient.
+//! After an explicit row click require a new announcement on a newly bound
+//! socket. Queued packets from the chooser cannot authorize a stale connect.
+use super::super::{
+    nearby_lan::{detect_one_physical_link, LocalLink},
+    reverse_tcp::{bind_direct_index, connect_selected, DirectWifiRoute},
+};
+use opendrop_android_sender::linux_one_time::AwakeEpoch;
+use opendrop_core::nearby::{NearbyCandidate, TcpDirection, NEARBY_UDP_PORT};
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    io,
+    mem::size_of,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket},
+    os::fd::{AsRawFd, FromRawFd},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, TryRecvError},
+    },
+    time::{Duration, Instant},
+};
+
+const FRESH: Duration = Duration::from_secs(6);
+const WINDOW: Duration = Duration::from_secs(120);
+const TICK: Duration = Duration::from_millis(100);
+const MAX_PACKETS: usize = 2048;
+const MAX_PEERS: usize = 16;
+
+fn refuse(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Link {
+    details: LocalLink,
+    index: u32,
+}
+impl Link {
+    fn current() -> io::Result<Self> {
+        let details = detect_one_physical_link()?;
+        if !Path::new("/sys/class/net")
+            .join(&details.interface)
+            .join("wireless")
+            .is_dir()
+        {
+            return Err(refuse(
+                "A single supported private Wi-Fi connection is required.",
+            ));
+        }
+        let name =
+            CString::new(details.interface.as_str()).map_err(|_| refuse("Invalid interface."))?;
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Err(refuse("Wi-Fi link went away."));
+        }
+        Ok(Self { details, index })
+    }
+    fn check(&self) -> io::Result<()> {
+        if Self::current()? != *self {
+            return Err(refuse("Wi-Fi connection changed. Start again."));
+        }
+        Ok(())
+    }
+    fn observe(&self, bytes: &[u8], ip: Ipv4Addr) -> Option<NearbyCandidate> {
+        let mask = u32::MAX << (32 - self.details.prefix);
+        let host = u32::from(ip) & !mask;
+        if host == 0 || host == !mask {
+            return None;
+        }
+        let peer =
+            NearbyCandidate::from_packet(bytes, ip, self.details.source, self.details.prefix)
+                .ok()?;
+        (peer.sender_tcp_direction() == Ok(TcpDirection::LocalConnects)).then_some(peer)
+    }
+    fn listener(&self) -> io::Result<UdpSocket> {
+        self.check()?;
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Ownership acquired before any fallible option/bind operation.
+        let socket = unsafe { UdpSocket::from_raw_fd(raw) };
+        bind_direct_index(socket.as_raw_fd(), self.index)?;
+        let local = libc::sockaddr_in {
+            sin_family: libc::AF_INET as _,
+            sin_port: NEARBY_UDP_PORT.to_be(),
+            sin_addr: libc::in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        if unsafe {
+            libc::bind(
+                raw,
+                (&local as *const libc::sockaddr_in).cast(),
+                size_of::<libc::sockaddr_in>() as _,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        socket.set_read_timeout(Some(TICK))?;
+        Ok(socket)
+    }
+}
+
+struct Seen {
+    peer: NearbyCandidate,
+    id: usize,
+    at: Instant,
+}
+#[derive(Default)]
+struct Roster {
+    peers: BTreeMap<SocketAddrV4, Seen>,
+    next: usize,
+}
+impl Roster {
+    fn expire(&mut self, now: Instant) {
+        self.peers
+            .retain(|_, p| now.saturating_duration_since(p.at) < FRESH);
+    }
+    fn record(&mut self, p: NearbyCandidate, now: Instant) -> io::Result<()> {
+        self.expire(now);
+        if self
+            .peers
+            .values()
+            .any(|s| s.peer.peer != p.peer && s.peer.session_nonce == p.session_nonce)
+        {
+            return Err(refuse("Conflicting nearby sessions. Nothing was sent."));
+        }
+        if let Some(old) = self.peers.get_mut(&p.peer) {
+            if old.peer != p {
+                return Err(refuse(
+                    "Receiver session changed. Choose again in a new scan.",
+                ));
+            }
+            old.at = now;
+        } else {
+            if self.peers.len() >= MAX_PEERS {
+                return Err(refuse("Too many nearby receivers. Nothing was sent."));
+            }
+            self.next += 1;
+            self.peers.insert(
+                p.peer,
+                Seen {
+                    peer: p,
+                    id: self.next,
+                    at: now,
+                },
+            );
+        }
+        Ok(())
+    }
+    fn rows(&self) -> Vec<(usize, String)> {
+        self.peers
+            .values()
+            .map(|s| {
+                (
+                    s.id,
+                    format!("Nearby receiver at {} (unverified)", s.peer.peer.ip()),
+                )
+            })
+            .collect()
+    }
+    fn selected(&mut self, id: usize, now: Instant) -> io::Result<NearbyCandidate> {
+        self.expire(now);
+        self.peers
+            .values()
+            .find(|s| s.id == id)
+            .map(|s| s.peer.clone())
+            .ok_or_else(|| refuse("Selected receiver expired. Nothing was sent."))
+    }
+}
+
+// Other fresh receivers are not substitutes. A reused address with a changed
+// session, or the same session on a second address, invalidates the choice.
+fn reconfirm(selected: &NearbyCandidate, current: &NearbyCandidate) -> io::Result<bool> {
+    if current.peer == selected.peer || current.session_nonce == selected.session_nonce {
+        if current != selected {
+            return Err(refuse("Selected receiver changed. Nothing was sent."));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn packet(sock: &UdpSocket, link: &Link, count: &mut usize) -> io::Result<Option<NearbyCandidate>> {
+    // Larger than exact ODNB length, so oversized/truncated input can't pass.
+    let mut buf = [0u8; 256];
+    match sock.recv_from(&mut buf) {
+        Ok((n, SocketAddr::V4(src))) => {
+            *count += 1;
+            if *count > MAX_PACKETS {
+                return Err(refuse("Too many discovery packets. Nothing was sent."));
+            }
+            Ok(link.observe(&buf[..n], *src.ip()))
+        }
+        Ok(_) => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn choose_and_connect(
+    active: &AtomicBool,
+    awake: &AwakeEpoch,
+    choice: &Receiver<usize>,
+    mut show: impl FnMut(Vec<(usize, String)>) -> io::Result<()>,
+) -> io::Result<TcpStream> {
+    let end = Instant::now() + WINDOW;
+    live(active, awake, end)?;
+    let link = Link::current()?;
+    live(active, awake, end)?;
+    let socket = link.listener()?;
+    let mut roster = Roster::default();
+    let mut last = Vec::new();
+    let mut count = 0;
+    let selected = loop {
+        live(active, awake, end)?;
+        link.check()?;
+        if let Some(p) = packet(&socket, &link, &mut count)? {
+            roster.record(p, Instant::now())?;
+        }
+        roster.expire(Instant::now());
+        let rows = roster.rows();
+        if rows != last {
+            show(rows.clone())?;
+            last = rows;
+        }
+        match choice.try_recv() {
+            Ok(id) => break roster.selected(id, Instant::now())?,
+            Err(TryRecvError::Disconnected) => return Err(refuse("Owner stopped.")),
+            Err(TryRecvError::Empty) => {}
+        }
+    };
+    drop(socket);
+    let confirm_by = end.min(Instant::now() + FRESH);
+    live(active, awake, confirm_by)?;
+    let fresh = link.listener()?;
+    loop {
+        live(active, awake, confirm_by)?;
+        link.check()?;
+        if let Some(p) = packet(&fresh, &link, &mut count)? {
+            if reconfirm(&selected, &p)? {
+                break;
+            }
+            roster.record(p, Instant::now())?;
+        }
+    }
+    live(active, awake, confirm_by)?;
+    link.check()?;
+    let route = DirectWifiRoute {
+        interface: link.details.interface.clone(),
+        source: link.details.source,
+        peer: selected.peer,
+    };
+    let conn = connect_selected(&route, active, link.index, awake)?;
+    live(active, awake, end)?;
+    link.check()?;
+    Ok(conn)
+}
+
+fn live(active: &AtomicBool, awake: &AwakeEpoch, end: Instant) -> io::Result<()> {
+    if !active.load(Ordering::Acquire) || !awake.is_current() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Owner stopped."));
+    }
+    if Instant::now() >= end {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Receiver not found or no longer advertising.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opendrop_core::nearby::{AdvertisedRole, NearbyBeacon};
+    fn link() -> Link {
+        Link {
+            details: LocalLink {
+                source: "192.168.4.2".parse().unwrap(),
+                prefix: 24,
+                interface: "wireless-test".into(),
+            },
+            index: 3,
+        }
+    }
+    fn beacon(n: u8) -> Vec<u8> {
+        let mut b = NearbyBeacon::fresh(AdvertisedRole::ReceiverTcpListener)
+            .unwrap()
+            .encode();
+        b[8..].fill(n);
+        b.into()
+    }
+    fn candidate(ip: u8, n: u8) -> NearbyCandidate {
+        link()
+            .observe(&beacon(n), Ipv4Addr::new(192, 168, 4, ip))
+            .unwrap()
+    }
+    #[test]
+    fn only_direct_receiver_unicast_peers_have_rows() {
+        let l = link();
+        for a in [
+            "192.168.4.0",
+            "192.168.4.255",
+            "192.168.4.2",
+            "192.168.3.3",
+            "8.8.8.8",
+        ] {
+            assert!(l.observe(&beacon(1), a.parse().unwrap()).is_none());
+        }
+        let mut bad = beacon(1);
+        bad[5] = 2;
+        assert!(l.observe(&bad, Ipv4Addr::new(192, 168, 4, 3)).is_none());
+    }
+    #[test]
+    fn explicit_stable_row_not_first_and_no_stale_reselection() {
+        let now = Instant::now();
+        let mut list = Roster::default();
+        list.record(candidate(20, 1), now).unwrap();
+        list.record(candidate(15, 2), now).unwrap();
+        assert_eq!(list.rows()[0].0, 2);
+        assert_eq!(list.selected(1, now).unwrap(), candidate(20, 1));
+        assert!(list.selected(0, now).is_err());
+        assert!(list.selected(2, now + FRESH).is_err());
+        list.record(candidate(15, 2), now + FRESH).unwrap();
+        assert!(list.selected(2, now + FRESH).is_err());
+    }
+    #[test]
+    fn only_repeat_of_the_exact_selected_observation_can_open_transport() {
+        let chosen = candidate(25, 19);
+        assert!(reconfirm(&chosen, &candidate(25, 19)).unwrap());
+        assert!(!reconfirm(&chosen, &candidate(18, 11)).unwrap());
+        assert!(reconfirm(&chosen, &candidate(25, 15)).is_err());
+        assert!(reconfirm(&chosen, &candidate(18, 19)).is_err());
+        let mut swapped = chosen.clone();
+        swapped.link_source = "192.168.4.67".parse().unwrap();
+        assert!(reconfirm(&chosen, &swapped).is_err());
+        let mut changed_link = link();
+        changed_link.index += 1;
+        assert_ne!(link(), changed_link);
+    }
+
+    #[test]
+    fn limits_conflicts_and_owner_stop_fail_closed() {
+        let now = Instant::now();
+        let mut list = Roster::default();
+        for i in 10..26 {
+            list.record(candidate(i, i), now).unwrap();
+        }
+        assert!(list.record(candidate(28, 28), now).is_err());
+        assert!(list.record(candidate(22, 33), now).is_err());
+        assert!(list.record(candidate(40, 20), now).is_err());
+        let awake = AwakeEpoch::start().unwrap();
+        assert!(live(&AtomicBool::new(false), &awake, now + WINDOW).is_err());
+        assert!(live(&AtomicBool::new(true), &awake, now).is_err());
+    }
+}

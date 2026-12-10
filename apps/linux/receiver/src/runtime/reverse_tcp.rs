@@ -2,6 +2,7 @@
 //! and logical FILE RECEIVER roles. One connection per owner gesture.
 //! No DNS, default-route fallback, wildcard binding or background retries.
 use libc::{self, c_void, sockaddr, sockaddr_in, socklen_t};
+use opendrop_android_sender::linux_one_time::AwakeEpoch;
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
@@ -131,7 +132,55 @@ pub(super) fn connect_exact(
     running: &AtomicBool,
     test_loopback: bool,
 ) -> io::Result<TcpStream> {
-    if !running.load(Ordering::Acquire) {
+    connect(route, running, test_loopback, None)
+}
+
+// The sender pins the observed kernel interface index, not just its reusable
+// display name. No SYN may pass a gateway, even on the chosen interface.
+pub(super) fn connect_selected(
+    route: &DirectWifiRoute,
+    running: &AtomicBool,
+    ifindex: u32,
+    awake: &AwakeEpoch,
+) -> io::Result<TcpStream> {
+    connect(route, running, false, Some((ifindex, awake)))
+}
+
+pub(super) fn bind_direct_index(fd: RawFd, ifindex: u32) -> io::Result<()> {
+    let index = i32::try_from(ifindex)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| io::Error::other("missing interface index"))?;
+    for (opt, value) in [
+        (linux_raw_sys::net::SO_BINDTOIFINDEX as i32, index),
+        (libc::SO_DONTROUTE, 1),
+    ] {
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&value as *const i32).cast(),
+                size_of::<i32>() as socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn connect(
+    route: &DirectWifiRoute,
+    running: &AtomicBool,
+    test_loopback: bool,
+    owner_route: Option<(u32, &AwakeEpoch)>,
+) -> io::Result<TcpStream> {
+    let live = || {
+        running.load(Ordering::Acquire) && owner_route.is_none_or(|(_, awake)| awake.is_current())
+    };
+    if !live() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "owner cancelled before TCP initiation",
@@ -159,17 +208,21 @@ pub(super) fn connect_exact(
         }
     }
     let mut fd = OwnedFd(raw);
-    let bind_device = unsafe {
-        libc::setsockopt(
-            fd.0,
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            device.as_ptr().cast::<c_void>(),
-            (device.as_bytes_with_nul().len()) as socklen_t,
-        )
-    };
-    if bind_device != 0 {
-        return Err(io::Error::last_os_error());
+    if let Some((index, _)) = owner_route {
+        bind_direct_index(fd.0, index)?;
+    } else {
+        let bind_device = unsafe {
+            libc::setsockopt(
+                fd.0,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                device.as_ptr().cast::<c_void>(),
+                (device.as_bytes_with_nul().len()) as socklen_t,
+            )
+        };
+        if bind_device != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     let source = sockaddr(route.source, 0);
     if unsafe {
@@ -183,7 +236,7 @@ pub(super) fn connect_exact(
         return Err(io::Error::last_os_error());
     }
     let peer = sockaddr(*route.peer.ip(), route.peer.port());
-    if !running.load(Ordering::Acquire) {
+    if !live() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "owner revoked before TCP initiation",
@@ -201,7 +254,7 @@ pub(super) fn connect_exact(
     }
     let started = Instant::now();
     loop {
-        if !running.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(8) {
+        if !live() || started.elapsed() >= Duration::from_secs(8) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "peer connect cancelled or expired",
@@ -255,6 +308,12 @@ pub(super) fn connect_exact(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "source or direct subnet changed during connector handshake",
+        ));
+    }
+    if owner_route.is_some() && !live() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "original owner stopped during TCP initiation",
         ));
     }
     Ok(stream)

@@ -11,6 +11,8 @@ pub mod guest_tls;
 pub mod identity;
 pub mod identity_profile;
 pub mod journal;
+#[cfg(all(target_os = "linux", feature = "linux-qt-consent"))]
+pub mod linux_one_time;
 pub mod nearby;
 pub mod policy;
 pub mod receiver;

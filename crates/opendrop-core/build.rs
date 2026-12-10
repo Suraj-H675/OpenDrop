@@ -36,6 +36,7 @@ fn main() {
         "IncomingOfferDialog.hpp",
         "IncomingOfferDialog.cpp",
         "QtConsentBridge.cpp",
+        "OutgoingPane.hpp",
         "KWalletGpg.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", qt_source.join(name).display());

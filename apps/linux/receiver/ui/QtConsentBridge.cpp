@@ -1,4 +1,6 @@
 #include "IncomingOfferDialog.hpp"
+#include "OutgoingPane.hpp"
+#include <systemd/sd-bus.h>
 
 #include <QApplication>
 #include <QDialog>
@@ -31,6 +33,7 @@ namespace {
 
 std::unique_ptr<QApplication> foregroundApp;
 std::unique_ptr<QWidget> foregroundWindow;
+std::unique_ptr<OutgoingPane> outgoing;
 QLabel *foregroundStatus = nullptr;
 QLabel *guestVisibilityExplanation = nullptr;
 std::atomic<bool> foregroundStop{false};
@@ -97,6 +100,43 @@ bool supportedOwnerDisplay() {
     return platform == QStringLiteral("wayland") || platform == QStringLiteral("xcb");
 }
 
+// Device lock must not turn a foreground one-time grant into unattended
+// operation. Query logind's LockedHint on this process's own session. If
+// the system does not expose it, sending fails closed.
+std::optional<OwnerSession> outgoingOwner;
+struct SenderBus {
+    sd_bus *bus = nullptr;
+    ~SenderBus() { sd_bus_unref(bus); }
+};
+bool outgoingUnlocked() {
+    static SenderBus handle;
+    if (!handle.bus) {
+        if (sd_bus_open_system(&handle.bus) < 0) return false;
+        if (sd_bus_set_method_call_timeout(handle.bus, 150000) < 0) {
+            handle.bus = sd_bus_unref(handle.bus);
+            return false;
+        }
+    }
+    int locked = 1, preparingForSleep = 1;
+    return sd_bus_get_property_trivial(handle.bus, "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/self", "org.freedesktop.login1.Session",
+        "LockedHint", nullptr, SD_BUS_TYPE_BOOLEAN, &locked) >= 0 && !locked &&
+        sd_bus_get_property_trivial(handle.bus, "org.freedesktop.login1",
+        "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "PreparingForSleep", nullptr, SD_BUS_TYPE_BOOLEAN, &preparingForSleep) >= 0 &&
+        !preparingForSleep;
+}
+bool outgoingOwnerLive() {
+    if (!foregroundApp || !outgoing || !foregroundWindow || !foregroundWindow->isVisible() ||
+        foregroundWindow->isMinimized() || caughtShutdownSignal || outgoing->cancelled ||
+        (outgoing->started && QGuiApplication::applicationState() != Qt::ApplicationActive) ||
+        foregroundStop.load(std::memory_order_acquire) || !supportedOwnerDisplay() ||
+        QThread::currentThread() != foregroundApp->thread()) return false;
+    const auto now = currentOwnerSession();
+    return outgoingOwner && now && now->name == outgoingOwner->name &&
+        now->uid == outgoingOwner->uid && now->seat == outgoingOwner->seat && outgoingUnlocked();
+}
+
 void updateGuestVisibilityControls(bool available) {
     auto *app = qobject_cast<QApplication *>(QCoreApplication::instance());
     if (!app || QThread::currentThread() != app->thread()) {
@@ -130,7 +170,7 @@ void updateGuestVisibilityControls(bool available) {
 
 // A visible owner-controlled foreground window remains alive outside modal
 // approvals. It registers no D-Bus endpoint or remote click capability.
-extern "C" int opendrop_qt_foreground_start() noexcept {
+static int startForeground(bool sending) noexcept {
     try {
         if (QCoreApplication::instance()) {
             return -1;
@@ -146,40 +186,57 @@ extern "C" int opendrop_qt_foreground_start() noexcept {
         std::signal(SIGINT, foreground_signal);
         std::signal(SIGTERM, foreground_signal);
         foregroundWindow = std::make_unique<QWidget>();
-        foregroundWindow->setWindowTitle(QStringLiteral("OpenDrop — Receiving"));
+        foregroundWindow->setWindowTitle(sending ? QStringLiteral("OpenDrop — Send a file") : QStringLiteral("OpenDrop — Receiving"));
         foregroundWindow->setMinimumWidth(430);
         auto *layout = new QVBoxLayout(foregroundWindow.get());
         foregroundStatus = new QLabel(
-            QStringLiteral("Waiting for a previously paired device."), foregroundWindow.get());
+            sending ? QStringLiteral("Protected sharing is the default. This sender does not yet support a protected profile. "
+               "If you have no protected identity and want a separate one-time profile, choose one file below. "
+               "You will name a new empty folder; it stays on disk, but the key does not. "
+               "No saved trust or receipt recovery after closing. An existing or locked profile cannot be used here.")
+                : QStringLiteral("Waiting for a previously paired device."), foregroundWindow.get());
         foregroundStatus->setObjectName(QStringLiteral("foregroundStatus"));
         foregroundStatus->setTextFormat(Qt::PlainText);
         foregroundStatus->setWordWrap(true);
         layout->addWidget(foregroundStatus);
-        guestVisibilityButton = new QPushButton(
-            QStringLiteral("Allow guest requests for 10 minutes"), foregroundWindow.get());
-        guestVisibilityButton->setEnabled(false);
-        layout->addWidget(guestVisibilityButton);
-        QObject::connect(guestVisibilityButton, &QPushButton::clicked,
-                         foregroundWindow.get(), []() {
-            // This state only records a genuine local widget event.
-            // Rust decides whether the admission policy may be opened.
-            pendingGuestVisibilityAction.store(1, std::memory_order_release);
-        });
-        guestVisibilityOffButton = new QPushButton(
-            QStringLiteral("Stop guest requests"), foregroundWindow.get());
-        guestVisibilityOffButton->setEnabled(false);
-        layout->addWidget(guestVisibilityOffButton);
-        guestVisibilityExplanation = new QLabel(foregroundWindow.get());
-        guestVisibilityExplanation->setObjectName(QStringLiteral("guestVisibilityExplanation"));
-        guestVisibilityExplanation->setTextFormat(Qt::PlainText);
-        guestVisibilityExplanation->setWordWrap(true);
-        guestVisibilityExplanation->hide();
-        layout->addWidget(guestVisibilityExplanation);
-        QObject::connect(guestVisibilityOffButton, &QPushButton::clicked,
-                         foregroundWindow.get(), []() {
-            pendingGuestVisibilityAction.store(2, std::memory_order_release);
-        });
-        auto *stop = new QPushButton(QStringLiteral("Stop receiving"), foregroundWindow.get());
+        if (sending) {
+            outgoingOwner = currentOwnerSession();
+            outgoing = std::make_unique<OutgoingPane>(foregroundWindow.get(), layout);
+            // Latch even brief backgrounding, rather than allowing a quick
+            // return of focus to resurrect the owner's former grant.
+            QObject::connect(foregroundApp.get(), &QGuiApplication::applicationStateChanged,
+                             foregroundWindow.get(), [](Qt::ApplicationState state) {
+                if (outgoing && outgoing->started && state != Qt::ApplicationActive) {
+                    outgoing->cancelled = true;
+                }
+            });
+        } else {
+            guestVisibilityButton = new QPushButton(
+                QStringLiteral("Allow guest requests for 10 minutes"), foregroundWindow.get());
+            guestVisibilityButton->setEnabled(false);
+            layout->addWidget(guestVisibilityButton);
+            QObject::connect(guestVisibilityButton, &QPushButton::clicked,
+                             foregroundWindow.get(), []() {
+                // This state only records a genuine local widget event.
+                // Rust decides whether the admission policy may be opened.
+                pendingGuestVisibilityAction.store(1, std::memory_order_release);
+            });
+            guestVisibilityOffButton = new QPushButton(
+                QStringLiteral("Stop guest requests"), foregroundWindow.get());
+            guestVisibilityOffButton->setEnabled(false);
+            layout->addWidget(guestVisibilityOffButton);
+            guestVisibilityExplanation = new QLabel(foregroundWindow.get());
+            guestVisibilityExplanation->setObjectName(QStringLiteral("guestVisibilityExplanation"));
+            guestVisibilityExplanation->setTextFormat(Qt::PlainText);
+            guestVisibilityExplanation->setWordWrap(true);
+            guestVisibilityExplanation->hide();
+            layout->addWidget(guestVisibilityExplanation);
+            QObject::connect(guestVisibilityOffButton, &QPushButton::clicked,
+                             foregroundWindow.get(), []() {
+                pendingGuestVisibilityAction.store(2, std::memory_order_release);
+            });
+        }
+        auto *stop = new QPushButton(sending ? QStringLiteral("Close") : QStringLiteral("Stop receiving"), foregroundWindow.get());
         layout->addWidget(stop);
         QObject::connect(stop, &QPushButton::clicked, foregroundWindow.get(), []() {
             foregroundStop.store(true, std::memory_order_release);
@@ -192,6 +249,34 @@ extern "C" int opendrop_qt_foreground_start() noexcept {
         foregroundStop.store(true, std::memory_order_release);
         return -1;
     }
+}
+
+extern "C" int opendrop_qt_foreground_start() noexcept { return startForeground(false); }
+extern "C" int opendrop_qt_outgoing_start() noexcept { return startForeground(true); }
+extern "C" int opendrop_qt_outgoing_live() noexcept {
+    try { return outgoingOwnerLive() ? 1 : 0; } catch (...) { return 0; }
+}
+extern "C" int opendrop_qt_outgoing_action() noexcept {
+    try { return outgoingOwnerLive() ? outgoing->take() : 0; } catch (...) { return 0; }
+}
+extern "C" int opendrop_qt_outgoing_path(int profile, char *out, size_t len) noexcept {
+    try {
+        if (!out || !outgoingOwnerLive()) return 0;
+        auto b = outgoing->choose(profile == 1, [] { return outgoingOwnerLive(); });
+        if (!b || b->isEmpty() || b->contains('\0') || static_cast<size_t>(b->size()) >= len) return 0;
+        std::memcpy(out, b->constData(), b->size()); out[b->size()] = '\0';
+        return 1;
+    } catch (...) { return 0; }
+}
+extern "C" void opendrop_qt_outgoing_stage(int choosing) noexcept {
+    try { if (outgoing) { if (choosing == 1) outgoing->choosing(); else outgoing->finish(); } }
+    catch (...) { foregroundStop.store(true); }
+}
+extern "C" void opendrop_qt_outgoing_clear_peers() noexcept {
+    try { if (outgoing) outgoing->clearPeers(); } catch (...) { foregroundStop.store(true); }
+}
+extern "C" void opendrop_qt_outgoing_row(int id, const char *label) noexcept {
+    try { if (outgoing && label) outgoing->row(id, QString::fromUtf8(label)); } catch (...) { foregroundStop.store(true); }
 }
 
 extern "C" int opendrop_qt_foreground_stop_requested() noexcept {
@@ -228,6 +313,8 @@ extern "C" void opendrop_qt_foreground_shutdown() noexcept {
     guestVisibilityOffButton = nullptr;
     guestVisibilityExplanation = nullptr;
     pendingGuestVisibilityAction.store(0, std::memory_order_release);
+    outgoing.reset();
+    outgoingOwner.reset();
     foregroundWindow.reset();
     foregroundApp.reset();
 }
@@ -325,7 +412,7 @@ extern "C" int opendrop_qt_present_guest_sas(
                          &dialog, &QDialog::reject);
         QTimer watch(&dialog);
         QObject::connect(&watch, &QTimer::timeout, &dialog, [&]() {
-            if (caughtShutdownSignal != 0 ||
+            if ((outgoing && !outgoingOwnerLive()) || caughtShutdownSignal != 0 ||
                 foregroundStop.load(std::memory_order_acquire) ||
                 transportStillActive(transportContext) != 1) {
                 dialog.reject();
@@ -334,6 +421,7 @@ extern "C" int opendrop_qt_present_guest_sas(
         watch.start(150);
         QTimer::singleShot(120000, &dialog, &QDialog::reject);
         if (dialog.exec() != QDialog::Accepted || !matchedFromButton ||
+            (outgoing && !outgoingOwnerLive()) ||
             transportStillActive(transportContext) != 1) {
             return 0;
         }

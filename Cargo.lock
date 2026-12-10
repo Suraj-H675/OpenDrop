@@ -323,6 +323,7 @@ dependencies = [
  "jni",
  "opendrop-core",
  "ring",
+ "rustix",
  "rustls",
  "sha2",
  "tempfile",
@@ -348,6 +349,7 @@ version = "0.1.0"
 dependencies = [
  "cryptoki",
  "libc",
+ "linux-raw-sys",
  "opendrop-android-sender",
  "opendrop-core",
  "ring",

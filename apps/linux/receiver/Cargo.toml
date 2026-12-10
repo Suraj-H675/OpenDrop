@@ -15,6 +15,8 @@ opendrop-core = { path = "../../../crates/opendrop-core", features = ["linux-qt-
 rustls = { version = "=0.23.45", default-features = false, features = ["std", "ring"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+opendrop-android-sender = { path = "../../../crates/opendrop-android-sender", features = ["linux-one-time-qt"] }
+linux-raw-sys = { version = "=0.12.1", features = ["net"] }
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
 sha2 = "=0.10.9"
 cryptoki = "=0.12.1"

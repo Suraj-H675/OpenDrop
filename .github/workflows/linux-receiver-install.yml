@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'apps/linux/receiver/**'
       - 'crates/opendrop-core/**'
+      - 'crates/opendrop-android-sender/**'
       - '.github/workflows/linux-receiver-install.yml'
   pull_request:
     branches: [main]
@@ -33,6 +34,37 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config qt6-base-dev libsystemd-dev
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify explicit Linux one-time ownership and receipt lifetimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p opendrop-core --features linux-qt-consent --lib linux_one_time::tests \
+            -- --color never --format pretty | tee "$RUNNER_TEMP/guest-root-tests.txt"
+          grep -Fx 'test linux_one_time::tests::an_expected_protected_identity_or_unclean_root_never_becomes_one_time ... ok' "$RUNNER_TEMP/guest-root-tests.txt"
+          cargo test --locked -p opendrop-android-sender --features linux-one-time-qt --lib \
+            -- --color never --format pretty | tee "$RUNNER_TEMP/one-time-sender-tests.txt"
+          for case in \
+            linux_source::tests::offer_keeps_selected_bytes_even_if_original_is_edited_and_replaced \
+            linux_one_time::tests::an_in_flight_receipt_query_ends_when_its_original_owner_closes \
+            linux_one_time::tests::suspend_seen_by_worker_invalidates_started_io_without_waiting_for_qt \
+            linux_one_time::awake::tests::awake_epoch_latches_sleep_and_uncertain_samples_for_all_copies \
+            linux_one_time::tests::receipt_window_checks_after_io_and_prevents_even_flush_at_the_deadline; do
+            grep -Fx "test $case ... ok" "$RUNNER_TEMP/one-time-sender-tests.txt"
+          done
+          cargo test --locked -p opendrop-linux-receiver --bin opendrop-linux-receiver runtime::outgoing:: \
+            -- --color never --format pretty | tee "$RUNNER_TEMP/desktop-send-tests.txt"
+          for case in \
+            runtime::outgoing::local::tests::picker_pins_selected_file_and_refuses_links_escapes_and_special_paths \
+            runtime::outgoing::discovery::tests::only_repeat_of_the_exact_selected_observation_can_open_transport \
+            runtime::outgoing::tests::stop_revokes_original_owner_and_worker_signal_even_if_cleanup_is_repeated \
+            runtime::outgoing::tests::owner_stop_preserves_only_an_already_authenticated_receipt \
+            runtime::outgoing::tests::sender_does_not_accept_configured_identity_endpoint_or_cli_source; do
+            grep -Fx "test $case ... ok" "$RUNNER_TEMP/desktop-send-tests.txt"
+          done
+          cmake -S apps/linux/receiver/ui -B "$RUNNER_TEMP/outgoing-qt" -DOPENDROP_BUILD_QT_TESTS=ON
+          cmake --build "$RUNNER_TEMP/outgoing-qt" --target opendrop-qt-outgoing-choice-test
+          ctest --test-dir "$RUNNER_TEMP/outgoing-qt" -R '^outgoing_owner_selection$' \
+            --output-on-failure --no-tests=error
       - name: Install the production receiver into an empty prefix and exercise its help
         shell: bash
         run: |
@@ -42,5 +74,6 @@ jobs:
           cargo install --locked --path apps/linux/receiver --root "$prefix"
           "$prefix/bin/opendrop-linux-receiver" --help > "$RUNNER_TEMP/receiver-help.txt"
           grep -Fq -- '--private-root ABS_PATH --destination ABS_PATH' "$RUNNER_TEMP/receiver-help.txt"
+          grep -Fq -- '--send opens the local desktop one-time file picker' "$RUNNER_TEMP/receiver-help.txt"
           cargo uninstall --root "$prefix" opendrop-linux-receiver
           test ! -e "$prefix/bin/opendrop-linux-receiver"

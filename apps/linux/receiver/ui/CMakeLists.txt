@@ -22,6 +22,11 @@ option(OPENDROP_BUILD_QT_TESTS "Build isolated hosted-only Qt dialog tests" OFF)
 if(OPENDROP_BUILD_QT_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     enable_testing()
+    add_executable(opendrop-qt-outgoing-choice-test QtOutgoingChoiceTest.cpp)
+    target_compile_features(opendrop-qt-outgoing-choice-test PRIVATE cxx_std_17)
+    target_link_libraries(opendrop-qt-outgoing-choice-test PRIVATE Qt6::Widgets)
+    add_test(NAME outgoing_owner_selection COMMAND opendrop-qt-outgoing-choice-test)
+
     add_executable(opendrop-qt-owner-dialog-test QtOwnerDialogTest.cpp)
     target_compile_features(opendrop-qt-owner-dialog-test PRIVATE cxx_std_17)
     target_link_libraries(opendrop-qt-owner-dialog-test PRIVATE

@@ -6,6 +6,18 @@
 //! The production Android bridge is compiled ONLY on Android, and never
 //! constructs software/private-file signing identities.
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-one-time-qt",
+    not(feature = "offline-smoke")
+))]
+pub mod linux_one_time;
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-one-time-qt",
+    not(feature = "offline-smoke")
+))]
+pub mod linux_source;
 #[cfg(all(not(feature = "offline-smoke"), any(target_os = "android", test)))]
 mod receipt_outcome;
 #[cfg(not(feature = "offline-smoke"))]

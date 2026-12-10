@@ -40,6 +40,7 @@ mod d148_netns_fixture;
 mod frame_deadline;
 mod guest_runtime;
 mod nearby_lan;
+mod outgoing;
 mod reverse_tcp;
 use frame_deadline::FrameDeadlineReader;
 use guest_runtime::{GuestConfig, GuestOfferRequest, GuestSasRequest};
@@ -372,6 +373,9 @@ pub fn run() -> Result<(), &'static str> {
                 .map_err(|_| "Receiver arguments must be valid UTF-8.")
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if args == ["--send"] {
+        return outgoing::run();
+    }
     if args == ["--provision-kwallet-gpg"] {
         #[cfg(feature = "kwallet-gpg")]
         {
@@ -407,6 +411,7 @@ pub fn run() -> Result<(), &'static str> {
              Guest mode requires EITHER a strictly preprovisioned hardware token\n\
              OR an explicitly selected independently verified GPG-encrypted\n\
              persistent KDE KWallet6 software identity (no automatic fallback).\n\
+             --send opens the local desktop one-time file picker, without receiving.\n\
              Separate --provision-kwallet-gpg is an OFFLINE owner-only action.\n\
              One-time mode generates a fresh RAM-only P256 key each launch,\n\
              offers NO permanent trust/autoaccept/postrestart receipt recovery.\n\

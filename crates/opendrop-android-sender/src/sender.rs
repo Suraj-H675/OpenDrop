@@ -254,7 +254,7 @@ fn prehash_with(
     Ok((total, Sha256Digest::parse(&hex_sha(&hash.finalize()))?))
 }
 
-fn hex_sha(digest: &[u8]) -> String {
+pub(crate) fn hex_sha(digest: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(digest.len() * 2);
     for part in digest {
@@ -408,6 +408,17 @@ impl<T: Read + Write> PendingPairing<T> {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-one-time-qt"))]
+    pub(crate) fn capture_linux_owner_confirmation(self) -> Result<LocallyConfirmed<T>> {
+        let approved = self.provisional.request_linux_qt_sas()?;
+        Ok(LocallyConfirmed {
+            tls: self.tls,
+            approved,
+            receiver_spki: self.receiver_spki,
+            receiver_device: self.receiver_device,
+            active: self.active,
+        })
+    }
     #[cfg(all(feature = "hosted-guest-fixture", debug_assertions))]
     #[doc(hidden)]
     pub fn confirm_for_hosted_fixture(self) -> Result<AuthenticatedSender<T>> {
@@ -422,6 +433,26 @@ impl<T: Read + Write> PendingPairing<T> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-one-time-qt"))]
+pub(crate) struct LocallyConfirmed<T: Read + Write> {
+    tls: StreamOwned<ClientConnection, T>,
+    approved: AwaitingPeerConfirmation,
+    receiver_spki: P256Spki,
+    receiver_device: opendrop_core::identity::DeviceId,
+    active: Arc<AtomicBool>,
+}
+#[cfg(all(target_os = "linux", feature = "linux-one-time-qt"))]
+impl<T: Read + Write> LocallyConfirmed<T> {
+    pub(crate) fn await_peer(self) -> Result<AuthenticatedSender<T>> {
+        finish_sas(
+            self.tls,
+            self.approved,
+            self.receiver_spki,
+            self.receiver_device,
+            self.active,
+        )
+    }
+}
 fn finish_sas<T: Read + Write>(
     mut tls: StreamOwned<ClientConnection, T>,
     approved: AwaitingPeerConfirmation,
@@ -469,10 +500,21 @@ impl<T: Read + Write> AuthenticatedSender<T> {
     /// Transfer one exact S1 Offer. A recovery verifier must be durably
     /// encrypted before ANY file byte is sent after GuestReady.
     pub fn send_one(
-        mut self,
+        self,
         offered: &GuestOfferV1,
         source: &mut impl Read,
         persist_recovery: impl FnOnce(&crate::recovery::PendingRecovery) -> Result<()>,
+    ) -> Result<Receipt> {
+        self.send_with_recovery(offered, source, |record| persist_recovery(&record))
+    }
+
+    // Deliberately crate-private: the only non-persistent owner is the
+    // separate Linux one-time typestate, not a public persistence override.
+    pub(crate) fn send_with_recovery(
+        mut self,
+        offered: &GuestOfferV1,
+        source: &mut impl Read,
+        retain_before_data: impl FnOnce(crate::recovery::PendingRecovery) -> Result<()>,
     ) -> Result<Receipt> {
         if !self.verified.is_active() || offered.sender() != self.verified.logical_sender_spki() {
             return Err(SendError::Protocol("wrong offer sender/session"));
@@ -497,7 +539,7 @@ impl<T: Read + Write> AuthenticatedSender<T> {
             self.receiver_device,
             credential,
         )?;
-        persist_recovery(&recovery)?;
+        retain_before_data(recovery)?;
 
         let deadline = deadline(TRANSFER_LIMIT)?;
         let mut hash = Sha256::new();

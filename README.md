@@ -12,7 +12,7 @@ sharing. Windows x64 compilation and unsigned MSIX package structure passed
 hosted CI; installation, native OS activation, Explorer runtime behavior and
 end-to-end Windows sharing are still untested.
 
-## Build the Linux receiver from source
+## Build the Linux desktop app from source
 
 On x86-64 Linux, start in a fresh checkout of this repository. You need Rust
 with Cargo (CI uses Rust 1.100.0), a C/C++ toolchain, CMake 3.21 or newer,
@@ -24,12 +24,22 @@ cargo install --locked --path apps/linux/receiver --root "$HOME/.local"
 "$HOME/.local/bin/opendrop-linux-receiver" --help
 ```
 
-This installs the experimental foreground receiver, **not** a desktop service
-or a complete sharing application. Showing help does not start discovery,
+This installs the experimental foreground desktop app, **not** a desktop
+service or a complete sharing application. Showing help does not start discovery,
 open a listener, or enroll a peer. The normal release build does not enable
 the hosted test identities or simulated owner actions. To remove this
 installation, run `cargo uninstall --root "$HOME/.local" opendrop-linux-receiver`.
 This does not remove any files you received.
+
+For the experimental single-file sender, open `opendrop-linux-receiver --send`
+from an active local desktop session. Choose a regular local file (up to 64 MiB),
+a new one-time profile folder, and a compatible receiver on the same private
+Wi-Fi. The receiver must make itself visible. Compare the code on both devices;
+the receiver separately accepts the file and destination. This mode does not
+open or replace existing profiles, save a pairing, or offer receipt recovery.
+It stays bound to your original active desktop; a lock or detected sleep ends
+that attempt. If delivery is unknown, check with the recipient before sending
+again. This is not routerless or Android receiving support.
 
 For the normal Android sender, see [Android build instructions](apps/android/README.md).
 
