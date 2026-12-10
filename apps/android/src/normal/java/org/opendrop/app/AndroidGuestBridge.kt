@@ -26,11 +26,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * a known client interface. Neither route changes network configuration or trusts
  * the peer on the strength of its address.
  */
-class AndroidGuestBridge(
+class AndroidGuestBridge internal constructor(
     private val activity: Activity,
     private val shares: List<SharedFile>,
-    private val onDiagnostic: (NearbyDiagnostic, Int) -> Unit = { _, _ -> },
+    private val selectedLan: ObservedLan?,
+    private val onDiagnostic: (NearbyDiagnostic, Int) -> Unit,
 ) {
+    constructor(
+        activity: Activity,
+        shares: List<SharedFile>,
+        onDiagnostic: (NearbyDiagnostic, Int) -> Unit = { _, _ -> },
+    ) : this(activity, shares, null, onDiagnostic)
+
     private val cancelled = AtomicBoolean(false)
     // JNI compares this exact bridge-owned throwable. A provider exception,
     // even one of the same type or text during a stop, is not this signal.
@@ -141,7 +148,14 @@ class AndroidGuestBridge(
             "No unambiguous Wi-Fi/Ethernet route directly to this peer; cellular fallback disabled"
         }
         closeNetwork()
-        val socket = available.single().socketFactory.createSocket()
+        val route = available.single()
+        if (selectedLan != null) {
+            val addresses = manager.getLinkProperties(route)?.linkAddresses.orEmpty()
+            check(addresses.any { selectedLan.matches(route.networkHandle, it.address, it.prefixLength) }) {
+                "The selected nearby device's network changed. Choose a recipient again."
+            }
+        }
+        val socket = route.socketFactory.createSocket()
         synchronized(this) {
             check(!cancelled.get() && connectingSocket == null &&
                 activeSocket == null && activeListener == null)

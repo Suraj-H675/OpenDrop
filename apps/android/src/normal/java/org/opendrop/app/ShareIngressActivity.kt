@@ -31,11 +31,7 @@ class ShareIngressActivity : Activity() {
     private val recoveryQuery = RecoveryQueryPermit()
     private var resumedForInput = false
     private var discovery: NearbyLocalDiscovery? = null
-    private data class SeenCandidate(
-        val candidate: NearbyLocalWire.Candidate,
-        val observedAtMs: Long,
-    )
-    private val nearby = linkedMapOf<String, SeenCandidate>()
+    private val nearby = NearbyRecipients()
     private var sources: List<SharedFile> = emptyList()
     private val nearbyStatus = NearbyStatusPolicy()
 
@@ -119,28 +115,36 @@ class ShareIngressActivity : Activity() {
     override fun onStart() {
         super.onStart()
         foreground = true
-        if (!sending) {
-            nearby.clear()
-            val newDiscovery = NearbyLocalDiscovery(
-                this,
-                onCandidate = { candidate ->
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
-                            nearby[candidate.address.hostAddress + ":" + candidate.port] =
-                                SeenCandidate(candidate, SystemClock.elapsedRealtime())
-                            while (nearby.size > 16) nearby.remove(nearby.keys.first())
-                            updateStatus("${nearby.size} nearby candidate(s). " +
-                                "Choose a recipient, then compare the ten-digit code on both devices.")
-                        }
-                    }
-                },
-                onUnavailable = { message ->
-                    updateStatus("$message If this phone is already hosting a hotspot, you can try the local fallback.")
+        startDiscovery()
+    }
+
+    private fun stopDiscovery() {
+        nearby.stop() // retire even already-queued worker callbacks before closing the socket
+        discovery?.close()
+        discovery = null
+    }
+
+    private fun startDiscovery() {
+        if (!foreground || discovery != null || sending || isFinishing || isDestroyed) return
+        val scan = nearby.start()
+        fun unavailable(message: String) = runOnUiThread {
+            if (nearby.isCurrent(scan)) {
+                stopDiscovery()
+                updateStatus(message)
+            }
+        }
+        val next = NearbyLocalDiscovery(this, { candidate, lan, receivedAt ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val count = nearby.observe(scan, candidate, lan, receivedAt, SystemClock.elapsedRealtime())
+                    if (count != null) updateStatus("$count nearby candidate(s). " +
+                        "Choose a recipient, then compare the ten-digit code on both devices.")
                 }
-            )
-            discovery = newDiscovery
-            runCatching { newDiscovery.start() }
-                .onFailure { updateStatus("Nearby search unavailable. No file was sent.") }
+            }
+        }, ::unavailable)
+        discovery = next
+        runCatching { next.start() }.onFailure {
+            unavailable("Nearby search unavailable. No file was sent.")
         }
     }
 
@@ -148,12 +152,7 @@ class ShareIngressActivity : Activity() {
         if (!canChooseRecipient()) return
         val route = RecipientChoice.Route(recoveryId)
         recipientChoices.begin(route)
-        val now = SystemClock.elapsedRealtime()
-        nearby.entries.removeAll { now - it.value.observedAtMs > 12_000L }
-        val candidates = nearby.values
-            .map { it.candidate }
-            .filter { it.role == NearbyLocalWire.receiverListener }
-            .distinctBy { it.address.hostAddress + ":" + it.port }
+        val candidates = nearby.choices(SystemClock.elapsedRealtime())
         if (candidates.isEmpty()) {
             // Only offer the existing-hotspot fallback. A candidate address
             // neither proves hotspot ownership nor authenticates the receiver.
@@ -248,12 +247,18 @@ class ShareIngressActivity : Activity() {
     private fun startTransfer(
         route: RecipientChoice.Route,
         shown: DialogInterface,
-        recipient: NearbyLocalWire.Candidate?,
+        selection: NearbyRecipients.Choice?,
         reverseTcp: Boolean,
     ) {
         // This is the last main-thread boundary before replacing the receipt status
         // and constructing a native bridge. A late or duplicate click has no effect.
         if (!takeVisibleChoice(route, shown)) return
+        if (selection != null && !nearby.stillVisible(selection, SystemClock.elapsedRealtime())) {
+            recoveryNotice.text = "That nearby device is no longer available. Choose a recipient again."
+            recoveryNotice.visibility = View.VISIBLE
+            return
+        }
+        val recipient = selection?.candidate
         val selectedRecoveryId = route.recoveryId
         val recovery = selectedRecoveryId != null
         val host = if (reverseTcp) "auto" else recipient?.address?.hostAddress
@@ -262,11 +267,10 @@ class ShareIngressActivity : Activity() {
             updateStatus("No permitted local OpenDrop recipient was discovered.")
             return
         }
-        discovery?.close()
-        discovery = null
+        stopDiscovery()
         recoveryNotice.visibility = View.GONE
         val token = nearbyStatus.resetForOwnerAttempt(selectedRecoveryId)
-        val localBridge = AndroidGuestBridge(this, sources) { code, count ->
+        val localBridge = AndroidGuestBridge(this, sources, selection?.lan) { code, count ->
             val message = if (code == NearbyDiagnostic.HotspotBeaconSent)
                 "${code.label} (bounded count: $count)"
             else code.label
@@ -329,23 +333,10 @@ class ShareIngressActivity : Activity() {
                         send.isEnabled = sources.isNotEmpty()
                         recover.isEnabled = true
                     }
-                    if (foreground && !isFinishing && !isDestroyed) onStartDiscoveryAgain()
+                    startDiscovery()
                 }
             }
         }, "opendrop-foreground-guest-sender").start()
-    }
-
-    private fun onStartDiscoveryAgain() {
-        if (!foreground || discovery != null || sending || isFinishing || isDestroyed) return
-        val next = NearbyLocalDiscovery(this, { candidate ->
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed && !sending)
-                    nearby[candidate.address.hostAddress + ":" + candidate.port] =
-                        SeenCandidate(candidate, SystemClock.elapsedRealtime())
-            }
-        }, { updateStatus("Local discovery unavailable. No automatic WAN fallback.") })
-        discovery = next
-        runCatching { next.start() }
     }
 
     override fun onStop() {
@@ -354,8 +345,7 @@ class ShareIngressActivity : Activity() {
         // persisted after GuestReady, survives for manual receipt recovery.
         foreground = false
         cancelTransfer()
-        discovery?.close()
-        discovery = null
+        stopDiscovery()
         super.onStop()
     }
 

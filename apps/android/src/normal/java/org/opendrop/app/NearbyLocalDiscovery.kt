@@ -113,7 +113,7 @@ internal object NearbyLocalWire {
  */
 internal class NearbyLocalDiscovery(
     context: Context,
-    private val onCandidate: (NearbyLocalWire.Candidate) -> Unit,
+    private val onCandidate: (NearbyLocalWire.Candidate, ObservedLan, Long) -> Unit,
     private val onUnavailable: (String) -> Unit,
 ) : Closeable {
     private val app = context.applicationContext
@@ -143,37 +143,46 @@ internal class NearbyLocalDiscovery(
         }
         val (network, link) = available.single()
         val local = link.address as Inet4Address
+        val observedLink = ObservedLan(network.networkHandle, local, link.prefixLength)
         Thread({
+            var opened: DatagramSocket? = null
             try {
                 val udp = DatagramSocket(null)
-                udp.soTimeout = 250
+                opened = udp
+                socket = udp
+                if (!live.get()) return@Thread
+                udp.soTimeout = 2000
                 udp.reuseAddress = true
                 udp.bind(InetSocketAddress(NearbyLocalWire.discoveryPort))
                 network.bindSocket(udp)
-                socket = udp
-                // OS route/property recheck occurs on each received candidate,
-                // not just at startup. Never use default or cellular routing.
+                // Check after each packet and during silence; a retired LAN may stop emitting.
                 val buffer = ByteArray(128)
                 while (live.get()) {
                     val received = DatagramPacket(buffer, buffer.size)
-                    try { udp.receive(received) }
-                    catch (error: java.net.SocketTimeoutException) { continue }
+                    val receivedAt = try {
+                        udp.receive(received)
+                        SystemClock.elapsedRealtime()
+                    } catch (_: java.net.SocketTimeoutException) { null }
                     val refreshed = cm.getLinkProperties(network)
                     if (refreshed?.linkAddresses?.none {
                         it.address == local && it.prefixLength == link.prefixLength
-                    } != false) break
+                    } != false) {
+                        if (live.get()) onUnavailable("Local network changed. Nearby recipients are no longer available.")
+                        break
+                    }
+                    if (receivedAt == null) continue
                     val candidate = NearbyLocalWire.parse(
                         received.data, received.length, received.address,
                         local, link.prefixLength
                     )
                     if (candidate?.role == NearbyLocalWire.receiverListener) {
-                        onCandidate(candidate)
+                        onCandidate(candidate, observedLink, receivedAt)
                     }
                 }
             } catch (_: Exception) {
                 if (live.get()) onUnavailable("Local discovery is blocked or not permitted on this network.")
             } finally {
-                socket?.close()
+                opened?.close()
                 socket = null
                 live.set(false)
             }

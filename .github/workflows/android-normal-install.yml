@@ -46,7 +46,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android,x86_64-linux-android
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash apps/android/build-normal-jni.sh
-          gradle --no-daemon -p apps/android assembleNormalDebug lintNormalDebug
+          gradle --no-daemon -p apps/android assembleNormalDebug testNormalDebugUnitTest lintNormalDebug
       - name: Inspect the effective package, capabilities, native code and debug signature
         shell: bash
         run: |
