@@ -1,9 +1,8 @@
 # OpenDrop (working name)
 
 OpenDrop is an **early-stage** open-source project aiming to provide a secure,
-native-feeling, AirDrop-class local sharing experience across **Linux, Windows,
-and Android**. All three platforms are first-class development and release
-targets.
+native-feeling, AirDrop-class local sharing experience. **Linux and Android
+are the current development targets.** Windows remains a longer-term target.
 
 **Development status:** This repository contains experimental production
 foundations and native platform integration work. It is **not yet a finished
@@ -12,6 +11,25 @@ debug APK or compiled Linux component is not proof of end-to-end production
 sharing. Windows x64 compilation and unsigned MSIX package structure passed
 hosted CI; installation, native OS activation, Explorer runtime behavior and
 end-to-end Windows sharing are still untested.
+
+## Build the Linux receiver from source
+
+On x86-64 Linux, start in a fresh checkout of this repository. You need Rust
+with Cargo (CI uses Rust 1.100.0), a C/C++ toolchain, CMake 3.21 or newer,
+pkg-config, Qt 6 Widgets and the libsystemd development files. On Ubuntu 24.04
+the native packages are `build-essential cmake pkg-config qt6-base-dev libsystemd-dev`.
+
+```sh
+cargo install --locked --path apps/linux/receiver --root "$HOME/.local"
+"$HOME/.local/bin/opendrop-linux-receiver" --help
+```
+
+This installs the experimental foreground receiver, **not** a desktop service
+or a complete sharing application. Showing help does not start discovery,
+open a listener, or enroll a peer. The normal release build does not enable
+the hosted test identities or simulated owner actions. To remove this
+installation, run `cargo uninstall --root "$HOME/.local" opendrop-linux-receiver`.
+This does not remove any files you received.
 
 ## Scope and compatibility
 

@@ -1,6 +1,7 @@
 //! OpenDrop S1 foreground Linux receiver.
 //!
-//! This executable is intentionally NOT installed or started by CI. Existing
+//! CI installs the executable in a temporary prefix and checks its help;
+//! that check does not start the receiver or enable visibility. Existing
 //! paired peers use strict, provisioned mutual TLS 1.3 and journal trust.
 //! Unknown guests instead require an explicitly provisioned hardware P-256
 //! signing identity, owner-enabled visibility, mutually authenticated raw-
