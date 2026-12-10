@@ -34,11 +34,22 @@ verify_installed_apk() {
 verify_installed_apk "$pkg" "$local_hash"
 "${device[@]}" install -R -t "$testapk"
 verify_installed_apk "$pkg.test" "$INSPECTED_TEST_APK_SHA256"
-result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase downloads-provider \
-  org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"
-printf '%s\n' "$result"
-grep -Eq '^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:downloads-provider[[:space:]]*$' <<< "$result" || { echo 'Storage provider check did not pass' >&2; exit 1; }
-! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result" || exit 1
+run_storage_phase() {
+  local phase="$1" result
+  result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase "$phase" \
+    org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"
+  printf '%s\n' "$result"
+  grep -Eq "^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:${phase}[[:space:]]*$" <<< "$result" || { echo "Storage provider check did not pass: $phase" >&2; return 1; }
+  ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result"
+}
+run_storage_phase downloads-provider
+# Stop only this fresh verified package on the disposable hosted emulator.
+# Fail closed if its exact process is present before the restart witness.
+"${device[@]}" shell am force-stop "$pkg"
+stopped="$( "${device[@]}" shell ps -A -o NAME | tr -d '\r' )"
+grep -Eq '^NAME[[:space:]]*$' <<< "$stopped"
+! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; exit 1; }
+run_storage_phase downloads-restart
 "${device[@]}" uninstall "$pkg.test"
 "${device[@]}" uninstall "$pkg"
 after="$(packages)"
