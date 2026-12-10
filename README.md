@@ -31,6 +31,8 @@ the hosted test identities or simulated owner actions. To remove this
 installation, run `cargo uninstall --root "$HOME/.local" opendrop-linux-receiver`.
 This does not remove any files you received.
 
+For the normal Android sender, see [Android build instructions](apps/android/README.md).
+
 ## Scope and compatibility
 
 Our goal is a fast, intuitive, private local sharing experience across the
