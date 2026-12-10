@@ -25,10 +25,17 @@ pub mod recovery;
 #[cfg(not(feature = "offline-smoke"))]
 pub mod sender;
 
+#[cfg(all(target_os = "android", not(feature = "offline-smoke")))]
+mod android_files_jni;
 #[cfg(target_os = "android")]
 mod android_identity_probe;
 #[cfg(all(target_os = "android", not(feature = "offline-smoke")))]
 mod android_jni;
+#[cfg(all(
+    not(feature = "offline-smoke"),
+    any(target_os = "android", all(test, target_os = "linux"))
+))]
+mod received_storage;
 
 #[cfg(all(feature = "offline-smoke", feature = "hosted-guest-fixture"))]
 compile_error!("offline Android diagnostic cannot link hosted sender fixture");

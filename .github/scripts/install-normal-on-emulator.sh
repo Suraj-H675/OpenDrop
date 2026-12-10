@@ -42,17 +42,24 @@ run_storage_phase() {
   grep -Eq "^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:${phase}[[:space:]]*$" <<< "$result" || { echo "Storage provider check did not pass: $phase" >&2; return 1; }
   ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result"
 }
-run_storage_phase downloads-provider
 # Stop only this fresh verified package on the disposable hosted emulator.
 # Fail closed if its exact process is present before the restart witness.
-"${device[@]}" shell am force-stop "$pkg"
-stopped="$( "${device[@]}" shell ps -A -o NAME | tr -d '\r' )"
-grep -Eq '^NAME[[:space:]]*$' <<< "$stopped"
-! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; exit 1; }
+stop_fixture_process() {
+  local stopped
+  "${device[@]}" shell am force-stop "$pkg"
+  stopped="$( "${device[@]}" shell ps -A -o NAME | tr -d '\r' )"
+  grep -Eq '^NAME[[:space:]]*$' <<< "$stopped"
+  ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
+}
+run_storage_phase downloads-provider
+stop_fixture_process
 run_storage_phase downloads-restart
+run_storage_phase received-files-provider
+stop_fixture_process
+run_storage_phase received-files-restart
 "${device[@]}" uninstall "$pkg.test"
 "${device[@]}" uninstall "$pkg"
 after="$(packages)"
 ! grep -Fxq "package:$pkg" <<< "$after" || { echo 'Package not removed' >&2; exit 1; }
 ! grep -Fxq "package:$pkg.test" <<< "$after" || exit 1
-printf 'Normal APK %s: installed byte-for-byte, exercised scoped Downloads, and removed on a fresh API 35 x86-64 emulator. No app UI or peer transfer.\n' "$local_hash"
+printf 'Normal APK %s: installed byte-for-byte, exercised scoped Downloads and read-only Android Files, and removed on a fresh API 35 x86-64 emulator. No app UI or peer transfer.\n' "$local_hash"

@@ -43,6 +43,14 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                     checkpoint = "inspect-after-restart"
                     verifyDownloadsRestart(targetContext)
                 }
+                "received-files-provider" -> {
+                    checkpoint = "prepared-synthetic-files-journal"
+                    ReceivedFilesProviderChecks.prepare(targetContext)
+                }
+                "received-files-restart" -> {
+                    checkpoint = "received-files-after-restart"
+                    ReceivedFilesProviderChecks.checkVisibleAndReadOnly(targetContext)
+                }
                 "prepare" -> prepare()
                 "restart" -> verifyRestart()
                 else -> error("unknown instrumentation phase")

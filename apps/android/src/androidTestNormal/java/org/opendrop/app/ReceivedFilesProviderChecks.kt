@@ -1,0 +1,101 @@
+package org.opendrop.app
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.system.Os
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/** Real package/ART, provider and filesystem. Only synthetic local data in CI;
+ * seeded journal phases are not simulated consent, network delivery or ACKs. */
+internal object ReceivedFilesProviderChecks {
+    private const val authority = "org.opendrop.app.received"
+    private const val rootId = "opendrop-inbox"
+    private val first = "1".repeat(32)
+    private val second = "2".repeat(32)
+    private val pending = "3".repeat(32)
+    private val wrong = "4".repeat(32)
+    private val bytes = "OpenDrop verified-object fixture".encodeToByteArray()
+
+    private fun requireCheck(ok: Boolean, name: String) {
+        if (!ok) throw AssertionError(name)
+    }
+
+    private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun fixtureRoot(app: Context) = File(app.filesDir, "opendrop-received-v1")
+
+    private fun visible(app: Context): Map<String, String> {
+        val id = DocumentsContract.Document.COLUMN_DOCUMENT_ID
+        val name = DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        return checkNotNull(app.contentResolver.query(
+            DocumentsContract.buildChildDocumentsUri(authority, rootId),
+            arrayOf(id, name), null, null, null,
+        )).use { rows ->
+            buildMap {
+                while (rows.moveToNext()) requireCheck(put(rows.getString(0), rows.getString(1)) == null,
+                    "no duplicate document ID")
+            }
+        }
+    }
+
+    fun prepare(app: Context) {
+        val dir = fixtureRoot(app)
+        requireCheck(!dir.exists() && visible(app).isEmpty() && !dir.exists(),
+            "empty Files browse is read-only")
+        val staging = File(dir, "staging")
+        val objects = File(dir, "objects")
+        requireCheck(dir.mkdir() && staging.mkdir() && objects.mkdir(), "new private fixture layout only")
+        for (privateDir in listOf(dir, staging, objects)) Os.chmod(privateDir.path, 0b111000000)
+        val file = File(dir, "journal.sqlite")
+        requireCheck(file.createNewFile(), "new synthetic journal only")
+        Os.chmod(file.path, 0b110000000)
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("CREATE TABLE transfers (id TEXT PRIMARY KEY,peer TEXT,manifest TEXT,name TEXT," +
+                "bytes INTEGER,sha TEXT,phase TEXT,destination_ref TEXT)")
+            fun entry(id: String, actual: ByteArray, expected: ByteArray, phase: String) {
+                val obj = File(objects, id)
+                requireCheck(obj.createNewFile(), "new synthetic object only")
+                Os.chmod(obj.path, 0b110000000)
+                FileOutputStream(obj).use { it.write(actual); it.fd.sync() }
+                val info = Os.stat(obj.path)
+                val local = "android-inbox-v1/" + id + ":" + info.st_dev + ":" + info.st_ino
+                db.execSQL("INSERT INTO transfers VALUES (?,?,?,?,?,?,?,?)", arrayOf(
+                    id, "a".repeat(64), "b".repeat(64), "same-name.txt", expected.size,
+                    sha(expected), phase, local,
+                ))
+            }
+            entry(first, bytes, bytes, "committed")
+            entry(second, byteArrayOf(), byteArrayOf(), "committed")
+            entry(pending, bytes, bytes, "intent")
+            val bad = bytes.copyOf().apply { this[0] = 0 }
+            entry(wrong, bad, bytes, "committed")
+        }
+        checkVisibleAndReadOnly(app)
+    }
+
+    fun checkVisibleAndReadOnly(app: Context) {
+        val rows = visible(app)
+        requireCheck(rows.keys == setOf(first, second, wrong) && rows.values.all { it == "same-name.txt" },
+            "only committed rows, duplicate names do not collide")
+        val resolver = app.contentResolver
+        fun uri(id: String) = DocumentsContract.buildDocumentUri(authority, id)
+        fun read(id: String): ByteArray =
+            ParcelFileDescriptor.AutoCloseInputStream(checkNotNull(resolver.openFileDescriptor(uri(id), "r")))
+                .use { it.readBytes() }
+        fun refused(id: String, mode: String, signal: CancellationSignal? = null): Boolean =
+            runCatching { resolver.openFileDescriptor(uri(id), mode, signal)?.use { true } ?: false }
+                .getOrDefault(false).not()
+        requireCheck(read(first).contentEquals(bytes) && read(second).isEmpty(), "actual exact bytes, including zero bytes")
+        requireCheck(refused(first, "w") && refused(first, "rw"), "Files rejects write or truncate")
+        requireCheck(refused(pending, "r") && refused(wrong, "r"), "hidden intent and wrong bytes cannot open")
+        requireCheck(refused("../staging/" + pending, "r"), "non-document ID cannot open")
+        requireCheck(refused(first, "r", CancellationSignal().apply { cancel() }), "cancelled open refused")
+        requireCheck(read(first).contentEquals(bytes), "refusals did not change exact object")
+    }
+}

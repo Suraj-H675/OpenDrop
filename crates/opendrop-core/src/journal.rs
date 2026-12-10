@@ -11,6 +11,10 @@ use crate::policy::{self, PrivateVisibility, ReceiveDecision, Visibility};
 use crate::Error;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod android_inbox;
+#[cfg(target_os = "android")]
+pub use android_inbox::{AndroidInboxCatalog, CommittedAndroidObject};
 #[cfg(all(target_os = "linux", feature = "linux-qt-consent"))]
 use std::{fs::File, os::unix::fs::MetadataExt};
 

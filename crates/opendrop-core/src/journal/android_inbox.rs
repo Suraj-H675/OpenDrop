@@ -1,0 +1,185 @@
+//! Read-only projection of the Android receiver's committed journal state.
+//! Neither directory entries nor caller-provided document URIs are authority.
+use super::{FileOffer, KeyFingerprint, Sha256Digest, TransferId};
+use crate::Error;
+use rusqlite::{params, Connection, OpenFlags, Row};
+use std::{os::unix::fs::PermissionsExt, path::Path};
+
+const PREFIX: &str = "android-inbox-v1/";
+const PAGE_LIMIT: u32 = 64;
+
+fn valid_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn checked_id(reference: &str) -> Option<&str> {
+    let mut parts = reference.strip_prefix(PREFIX)?.split(':');
+    let id = parts.next().filter(|id| valid_id(id))?;
+    let number = |v: &str| v.parse::<u64>().ok().filter(|n| n.to_string() == v);
+    number(parts.next()?)?;
+    if number(parts.next()?)? == 0 || parts.next().is_some() {
+        return None;
+    }
+    Some(id)
+}
+
+/// Internal Android catalog record. JNI hands out only a validated -read-only-
+/// object descriptor and display metadata, never the journal's reference,
+/// authenticated peer information, or an authority to write.
+pub struct CommittedAndroidObject {
+    pub object_id: String,
+    pub offer: FileOffer,
+    pub destination_ref: String,
+}
+
+/// Does not create or modify records, accept a transfer or issue an ACK.
+pub struct AndroidInboxCatalog {
+    db: Connection,
+}
+
+impl AndroidInboxCatalog {
+    /// App-private path from the native storage owner, not a URI or intent.
+    /// SQLite read-only/no-follow open must not create a replacement journal.
+    pub fn open_app_journal(path: &Path) -> Result<Self, Error> {
+        let info = std::fs::symlink_metadata(path)?;
+        if !info.is_file() || info.permissions().mode() & 0o077 != 0 {
+            return Err(Error::Unauthorized);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")?;
+        Ok(Self { db })
+    }
+
+    /// Iterate with an app-internal cursor; do not expose transfer IDs to the
+    /// system Files client. No prompt action or peer packet can use this API.
+    pub fn page_after(
+        &self,
+        last: Option<&TransferId>,
+    ) -> Result<Vec<CommittedAndroidObject>, Error> {
+        let mut scan = self.db.prepare("SELECT t.id,t.peer,t.manifest,t.name,t.bytes,t.sha,t.destination_ref FROM transfers t
+            WHERE t.phase = 'committed' AND t.destination_ref GLOB 'android-inbox-v1/*' AND t.id > ?1
+            AND NOT EXISTS(SELECT 1 FROM transfers o WHERE o.id <> t.id AND o.phase = 'committed'
+                AND substr(o.destination_ref,1, length('android-inbox-v1/')+32)
+                    = substr(t.destination_ref,1, length('android-inbox-v1/')+32))
+            ORDER BY t.id LIMIT ?2")?;
+        let mut rows = scan.query(params![
+            last.map(TransferId::as_str).unwrap_or(""),
+            PAGE_LIMIT
+        ])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(read(row)?);
+        }
+        Ok(result)
+    }
+
+    /// An exact native document request may resolve only one local object.
+    /// Native storage still verifies the original object descriptor and digest.
+    pub fn find_committed(&self, object_id: &str) -> Result<Option<CommittedAndroidObject>, Error> {
+        if !valid_id(object_id) {
+            return Ok(None);
+        }
+        let mut scan = self.db.prepare(
+            "SELECT id,peer,manifest,name,bytes,sha,destination_ref FROM transfers
+            WHERE phase = 'committed' AND destination_ref GLOB ?1 LIMIT 2",
+        )?;
+        let mut rows = scan.query([format!("{PREFIX}{object_id}:*")])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let result = read(row)?;
+        if rows.next()?.is_some() || result.object_id != object_id {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Some(result))
+    }
+}
+
+fn read(row: &Row<'_>) -> Result<CommittedAndroidObject, Error> {
+    let destination_ref: String = row.get(6)?;
+    let object_id = checked_id(&destination_ref)
+        .ok_or(Error::Unauthorized)?
+        .to_owned();
+    let offer = FileOffer {
+        id: TransferId::parse(&row.get::<_, String>(0)?)?,
+        peer: KeyFingerprint::parse(&row.get::<_, String>(1)?)?,
+        manifest: Sha256Digest::parse(&row.get::<_, String>(2)?)?,
+        name: row.get(3)?,
+        bytes: u64::try_from(row.get::<_, i64>(4)?).map_err(|_| Error::Unauthorized)?,
+        sha256: Sha256Digest::parse(&row.get::<_, String>(5)?)?,
+    };
+    offer.validate()?;
+    Ok(CommittedAndroidObject {
+        object_id,
+        offer,
+        destination_ref,
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+
+    #[test]
+    fn catalog_excludes_pending_and_other_destinations_and_refuses_reused_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        let db = &journal.db;
+        let peer = "a".repeat(64);
+        let object = "1".repeat(32);
+        let ref1 = format!("{PREFIX}{object}:5:6");
+        let pending = "2".repeat(32);
+        let ref2 = format!("{PREFIX}{pending}:5:7");
+        let insert = |id: &str, phase: &str, dest: Option<&str>| {
+            db.execute(
+                "INSERT INTO transfers VALUES (?1,?2,?2,'example',0,?2,?3,?4)",
+                params![id.repeat(32), peer, phase, dest],
+            )
+            .unwrap();
+        };
+        insert("1", "committed", Some(&ref1));
+        insert("2", "intent", Some(&ref2));
+        insert("3", "committed", Some("some-other-provider"));
+        insert("4", "reserved", None);
+        let catalog = AndroidInboxCatalog::open_app_journal(&path).unwrap();
+        let page = catalog.page_after(None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].destination_ref, ref1);
+        assert_eq!(page[0].offer.name, "example");
+        assert_eq!(page[0].object_id, object);
+        assert!(catalog
+            .page_after(Some(&page[0].offer.id))
+            .unwrap()
+            .is_empty());
+        assert!(catalog.find_committed(&pending).unwrap().is_none());
+        assert!(catalog.find_committed("*").unwrap().is_none());
+        assert!(catalog.find_committed(&object).unwrap().is_some());
+        insert("5", "committed", Some(&ref1));
+        assert!(matches!(
+            catalog.find_committed(&object),
+            Err(Error::Unauthorized)
+        ));
+        assert!(catalog.page_after(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_only_catalog_rejects_missing_or_aliased_journal_without_creating_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.sqlite");
+        assert!(AndroidInboxCatalog::open_app_journal(&path).is_err());
+        assert!(!path.exists());
+        let _journal = Journal::open(&path).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        assert!(AndroidInboxCatalog::open_app_journal(&alias).is_err());
+    }
+}
