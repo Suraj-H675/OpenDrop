@@ -32,6 +32,15 @@ class AndroidGuestBridge(
     private val onDiagnostic: (NearbyDiagnostic, Int) -> Unit = { _, _ -> },
 ) {
     private val cancelled = AtomicBoolean(false)
+    // JNI compares this exact bridge-owned throwable. A provider exception,
+    // even one of the same type or text during a stop, is not this signal.
+    private val stoppedSource = java.io.IOException("Foreground source preparation stopped")
+    fun ownsSourceStop(cause: Throwable): Boolean = cause === stoppedSource
+
+    private fun requireSourceOwner() {
+        if (cancelled.get()) throw stoppedSource
+    }
+
     private val identity = GuestIdentity(activity)
     private val receipts = ProtectedReceiptStore(activity)
     private var activeSocket: Socket? = null
@@ -63,14 +72,19 @@ class AndroidGuestBridge(
 
     @Synchronized
     fun openSource(index: Int) {
-        check(!cancelled.get() && index in shares.indices) { "Source no longer permitted" }
+        check(index in shares.indices) { "Source no longer permitted" }
+        requireSourceOwner()
         closeSource()
         sourceStream = ShareSource.openForRead(activity.contentResolver, shares[index])
     }
 
     fun sourceChunk(max: Int): ByteArray? {
-        check(!cancelled.get() && max in 1..32768)
-        val source = sourceStream ?: error("No open content URI")
+        check(max in 1..32768)
+        val source = synchronized(this) {
+            requireSourceOwner()
+            sourceStream ?: error("No open content URI")
+        }
+        // Don't hold the lifecycle lock across provider I/O or infer why its read failed.
         val data = ByteArray(max)
         val count = source.read(data)
         check(count != 0) { "Content provider did not make progress" }

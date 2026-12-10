@@ -135,11 +135,60 @@ pub fn prehash_source(
     source: &mut impl Read,
     declared_size: Option<u64>,
 ) -> Result<(u64, Sha256Digest)> {
+    prehash_with(declared_size, |block| Ok(source.read(block)?))
+}
+
+// Only the pre-Offer pass settles this marker as cancellation. Payload reads
+// and receipt/End disposition keep their existing error paths.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, thiserror::Error)]
+#[error("source preparation stopped by this foreground owner")]
+pub(crate) struct OwnedSourceStop;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn prehash_for_owner<R: Read>(
+    active: &AtomicBool,
+    declared_size: Option<u64>,
+    open: impl FnOnce() -> Result<R>,
+) -> Result<(u64, Sha256Digest)> {
+    let check_owner = || {
+        if active.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(SendError::Cancelled)
+        }
+    };
+    let classify = |error| match error {
+        SendError::Io(ref e)
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<OwnedSourceStop>()) =>
+        {
+            SendError::Cancelled
+        }
+        other => other,
+    };
+    check_owner()?;
+    let mut source = open().map_err(classify)?;
+    let hash = prehash_with(declared_size, |block| {
+        check_owner()?;
+        source.read(block).map_err(|e| classify(SendError::Io(e)))
+    })?;
+    // UriStream closes the provider in Drop. Settle a successful hash only
+    // after cleanup, which can overlap an owner stop. Errors above stay errors.
+    drop(source);
+    check_owner()?;
+    Ok(hash)
+}
+
+fn prehash_with(
+    declared_size: Option<u64>,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+) -> Result<(u64, Sha256Digest)> {
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut block = [0u8; FILE_CHUNK];
     loop {
-        let count = source.read(&mut block)?;
+        let count = read(&mut block)?;
         if count == 0 {
             break;
         }
@@ -460,6 +509,123 @@ mod tests {
         assert_eq!(hash.as_str(), hex_sha(&Sha256::digest(&data)));
         let error = prehash_source(&mut io::Cursor::new(&data), Some(size + 1)).unwrap_err();
         assert!(matches!(error, SendError::Protocol(_)));
+    }
+
+    struct NextRead<F>(F);
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for NextRead<F> {
+        fn read(&mut self, block: &mut [u8]) -> io::Result<usize> {
+            (self.0)(block)
+        }
+    }
+
+    #[test]
+    fn foreground_prehash_stops_before_open_between_chunks_and_at_eof() {
+        let owner = AtomicBool::new(false);
+        let unopened = || -> Result<io::Empty> { panic!("stopped owner opened a source") };
+        assert!(matches!(
+            prehash_for_owner(&owner, None, unopened),
+            Err(SendError::Cancelled)
+        ));
+        for n in [1, 0] {
+            owner.store(true, Ordering::Release);
+            let mut reads = 0;
+            let source = NextRead(|bytes: &mut [u8]| {
+                reads += 1;
+                assert_eq!(reads, 1);
+                bytes[0] = 42;
+                owner.store(false, Ordering::Release);
+                Ok(n)
+            });
+            assert!(matches!(
+                prehash_for_owner(&owner, None, || Ok(source)),
+                Err(SendError::Cancelled)
+            ));
+            assert_eq!(reads, 1);
+        }
+    }
+
+    #[test]
+    fn foreground_prehash_classifies_only_the_explicit_owner_stop() {
+        let owner = AtomicBool::new(true);
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Other,
+        ] {
+            owner.store(true, Ordering::Release);
+            let source = NextRead(|_: &mut [u8]| {
+                owner.store(false, Ordering::Release);
+                Err(io::Error::new(kind, OwnedSourceStop.to_string()))
+            });
+            assert!(matches!(prehash_for_owner(&owner, None, || Ok(source)),
+                Err(SendError::Io(err)) if err.kind() == kind));
+        }
+        owner.store(true, Ordering::Release);
+        let typed = || io::Error::new(io::ErrorKind::PermissionDenied, OwnedSourceStop);
+        let open = || -> Result<io::Empty> { Err(SendError::Io(typed())) };
+        assert!(matches!(
+            prehash_for_owner(&owner, None, open),
+            Err(SendError::Cancelled)
+        ));
+        let source = NextRead(|_: &mut [u8]| Err(typed()));
+        assert!(matches!(
+            prehash_for_owner(&owner, None, || Ok(source)),
+            Err(SendError::Cancelled)
+        ));
+        assert!(matches!(
+            prehash_for_owner(&owner, Some(1), || Ok(io::empty())),
+            Err(SendError::Protocol(_))
+        ));
+        let good = b"foreground fixture";
+        let result = prehash_for_owner(&owner, Some(good.len() as u64), || Ok(&good[..])).unwrap();
+        assert_eq!(result.0, good.len() as u64);
+        assert_eq!(result.1.as_str(), hex_sha(&Sha256::digest(good)));
+    }
+
+    #[test]
+    fn foreground_prehash_settles_owner_after_source_cleanup() {
+        struct StopOnClose<'a> {
+            owner: &'a AtomicBool,
+            data: Option<&'static [u8]>,
+        }
+
+        impl Read for StopOnClose<'_> {
+            fn read(&mut self, block: &mut [u8]) -> io::Result<usize> {
+                self.data
+                    .as_mut()
+                    .ok_or(io::ErrorKind::PermissionDenied)?
+                    .read(block)
+            }
+        }
+
+        impl Drop for StopOnClose<'_> {
+            fn drop(&mut self) {
+                self.owner.store(false, Ordering::Release);
+            }
+        }
+
+        let owner = AtomicBool::new(true);
+        let run = |data, size| {
+            owner.store(true, Ordering::Release);
+            let result = prehash_for_owner(&owner, Some(size), || {
+                Ok(StopOnClose {
+                    owner: &owner,
+                    data,
+                })
+            });
+            assert!(!owner.load(Ordering::Acquire), "source was not closed");
+            result
+        };
+
+        assert!(matches!(run(Some(b"abc"), 3), Err(SendError::Cancelled)));
+        assert!(matches!(
+            run(Some(b"abc"), 4),
+            Err(SendError::Protocol(
+                "source provider declared inconsistent size"
+            ))
+        ));
+        assert!(matches!(run(None, 3),
+            Err(SendError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied));
     }
 
     struct RevokedUriReader;

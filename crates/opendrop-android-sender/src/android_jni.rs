@@ -5,7 +5,7 @@
 
 use crate::receipt_outcome::ReceiptPath;
 use crate::recovery::{recover_committed, PendingRecovery};
-use crate::sender::{connect_guest, prehash_source, prepare_offer};
+use crate::sender::{connect_guest, prehash_for_owner, prepare_offer, OwnedSourceStop};
 use crate::{Result, SendError};
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jint, jlong, jstring};
@@ -146,6 +146,31 @@ impl AndroidPort {
         Ok(socket)
     }
 
+    /// Clear the Java exception and recognize only this exact Activity bridge's
+    /// explicit source-stop signal. A denied URI, other bridge, or failed
+    /// classification stays an ordinary error, regardless of a later stop.
+    fn take_owned_source_stop(&self, env: &mut JNIEnv) -> bool {
+        let cause = env.exception_occurred();
+        if env.exception_clear().is_err() {
+            return false;
+        }
+        let Ok(cause) = cause else { return false };
+        if cause.is_null() {
+            return false;
+        }
+        env.call_method(
+            self.bridge.as_obj(),
+            "ownsSourceStop",
+            "(Ljava/lang/Throwable;)Z",
+            &[JValue::Object(cause.as_ref())],
+        )
+        .and_then(|result| result.z())
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            false
+        })
+    }
+
     fn open_source(&self, index: i32) -> Result<()> {
         let mut env = self
             .vm
@@ -158,8 +183,14 @@ impl AndroidPort {
             &[JValue::Int(index)],
         )
         .map_err(|_| {
-            let _ = env.exception_clear();
-            SendError::Protocol("Android content URI grant revoked or source unavailable")
+            if self.take_owned_source_stop(&mut env) {
+                SendError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    OwnedSourceStop,
+                ))
+            } else {
+                SendError::Protocol("Android content URI grant revoked or source unavailable")
+            }
         })?;
         Ok(())
     }
@@ -188,8 +219,11 @@ impl AndroidPort {
                 &[JValue::Int(len as i32)],
             )
             .map_err(|_| {
-                let _ = env.exception_clear();
-                io::Error::new(io::ErrorKind::PermissionDenied, "content URI grant lost")
+                if self.take_owned_source_stop(&mut env) {
+                    io::Error::new(io::ErrorKind::PermissionDenied, OwnedSourceStop)
+                } else {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "content URI grant lost")
+                }
             })?
             .l()
             .map_err(|_| io::Error::other("JNI read"))?;
@@ -485,10 +519,9 @@ fn send_one(
     reverse_tcp: bool,
 ) -> Result<String> {
     let identity = build_identity(port)?;
-    let (length, digest) = {
-        let mut input = UriStream::open(port, index)?;
-        prehash_source(&mut input, (size >= 0).then_some(size as u64))?
-    };
+    let (length, digest) = prehash_for_owner(&active, (size >= 0).then_some(size as u64), || {
+        UriStream::open(port, index)
+    })?;
     let offered = prepare_offer(&identity, name, length, digest)?;
     let socket = port.open_network(host, tcp_port, reverse_tcp)?;
     let pairing = connect_guest(socket, &identity, active)?;

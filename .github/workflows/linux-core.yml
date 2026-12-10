@@ -54,13 +54,16 @@ jobs:
             grep -Fx "test $case_name ... ok" "$report" > /dev/null
           done
 
-      - name: Check Android receipt outcomes without a device
+      - name: Check Android receipt outcomes and foreground source preparation without a device
         shell: bash
         run: |
           set -euo pipefail
           cases=(
             receipt_outcome::tests::a_failed_local_clear_does_not_reverse_an_authenticated_receipt
             receipt_outcome::tests::unresolved_rejected_and_cancelled_results_never_clear_or_confirm
+            sender::tests::foreground_prehash_stops_before_open_between_chunks_and_at_eof
+            sender::tests::foreground_prehash_classifies_only_the_explicit_owner_stop
+            sender::tests::foreground_prehash_settles_owner_after_source_cleanup
           )
           report="$RUNNER_TEMP/opendrop-receipt-outcomes.txt"
           cargo test --locked -p opendrop-android-sender --lib -- --exact "${cases[@]}" --color never --format pretty | tee "$report"
