@@ -43,7 +43,7 @@ private fun captureFailure(app: Context, id: Long, name: String): Nothing {
 internal fun prepareDownloadsRestart(app: Context) {
     val saved = File(app.filesDir, WITNESS)
     check(!saved.exists())
-    val destination = DownloadsDestination(app.contentResolver)
+    val destination = DownloadsDestination(app)
     val inspector = DownloadsReconciler(app)
     // Leave one row pending; expose another with its original in-process capability.
     // The next process must distinguish the two without publishing either.
@@ -52,7 +52,7 @@ internal fun prepareDownloadsRestart(app: Context) {
         val name = "OpenDrop-Restart-${UUID.randomUUID()}.txt"
         val lease = destination.stage(name, "text/plain", bytes.size.toLong(), hash(bytes), bytes.inputStream())
         val captured = inspector.capture(lease, name, "text/plain")
-            ?: captureFailure(app, lease.locator.id, name)
+            ?: captureFailure(app, lease.locator.id, lease.identity.pendingName)
         if (i == 1) lease.exposeAfterJournalIntent()
         captured
     }
@@ -70,6 +70,7 @@ internal fun prepareDownloadsRestart(app: Context) {
                 writeLong(it.generationAdded)
                 writeUTF(it.name)
                 writeUTF(it.mime)
+                writeUTF(it.pendingName)
             }
             flush()
         }
@@ -87,7 +88,7 @@ internal fun verifyDownloadsRestart(app: Context) {
         List(2) {
             DownloadsReconciler.RowIdentity(
                 DownloadsDestination.LocalRowLocator(input.readUTF(), input.readLong()),
-                input.readUTF(), input.readLong(), input.readUTF(), input.readUTF(),
+                input.readUTF(), input.readLong(), input.readUTF(), input.readUTF(), input.readUTF(),
             )
         }.also { check(input.read() == -1) }
     }

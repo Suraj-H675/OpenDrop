@@ -25,6 +25,7 @@ internal class DownloadsReconciler(private val provider: Provider) {
         val generationAdded: Long,
         val name: String,
         val mime: String,
+        val pendingName: String,
     )
 
     internal enum class Observation { MATCHED_PENDING, MATCHED_VISIBLE }
@@ -61,31 +62,31 @@ internal class DownloadsReconciler(private val provider: Provider) {
 
     /**
      * Capture the row observed for the live staging lease, not proof of a user's
-     * consent. Version and generation identify the row from this observation
-     * onward, not before capture. Never recreate an identity from a later row.
+     * consent. The private staging name and first generation come from the
+     * original insert, never from the row that happens to occupy the ID now.
      */
     fun capture(lease: DownloadsDestination.VerifiedPending, name: String, mime: String): RowIdentity? {
-        val locator = lease.locator
-        if (!provider.supported || !valid(locator) || name.isBlank() || mime.isBlank()) return null
+        val id = lease.identity
+        if (!provider.supported || !valid(id.locator) || id.name != name || id.mime != mime ||
+            !PendingDownloadName.matches(id.pendingName, name)) return null
         return observeSafely {
-            val version = provider.version()?.takeIf { it.isNotBlank() } ?: return@observeSafely null
-            val row = provider.row(locator) ?: return@observeSafely null
-            if (!row.pending || !matches(row, locator, name, mime) ||
-                provider.version() != version) return@observeSafely null
-            RowIdentity(locator, version, row.generationAdded, name, mime)
+            val row = provider.row(id.locator) ?: return@observeSafely null
+            id.takeIf { row.pending && matches(row, id.locator, id.pendingName, mime) &&
+                row.generationAdded == id.generationAdded && provider.version() == id.providerVersion }
         }
     }
 
     fun observe(identity: RowIdentity, bytes: Long, sha256: ByteArray): Observation? {
         if (!provider.supported || !valid(identity.locator) || identity.providerVersion.isBlank() ||
-            identity.name.isBlank() || identity.mime.isBlank() ||
+            identity.name.isBlank() || !PendingDownloadName.matches(identity.pendingName, identity.name) || identity.mime.isBlank() ||
             bytes !in 0..(64L * 1024 * 1024) || sha256.size != 32) return null
         val expected = sha256.copyOf()
         return observeSafely {
             val locator = identity.locator
             if (provider.version() != identity.providerVersion) return@observeSafely null
             val before = provider.row(locator) ?: return@observeSafely null
-            if (!matches(before, locator, identity.name, identity.mime) ||
+            val expectedName = if (before.pending) identity.pendingName else identity.name
+            if (!matches(before, locator, expectedName, identity.mime) ||
                 before.generationAdded != identity.generationAdded ||
                 // MediaStore indexes file length on publication. A pending
                 // item may have no indexed size; never infer its byte length.
@@ -119,7 +120,7 @@ internal class DownloadsReconciler(private val provider: Provider) {
         return if (input.read() == -1) digest.digest() else null
     }
 
-    private class AndroidProvider(context: Context) : Provider {
+    internal class AndroidProvider(context: Context) : Provider {
         private val app = context.applicationContext
         private val resolver = app.contentResolver
         override val supported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R

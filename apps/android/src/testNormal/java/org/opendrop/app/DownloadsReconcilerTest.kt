@@ -11,13 +11,15 @@ class DownloadsReconcilerTest {
     private val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     private val locator = DownloadsDestination.LocalRowLocator("external_primary", 123L)
 
+    private val pendingName = PendingDownloadName.create("fixture.txt")
+
     private inner class Fake : DownloadsReconciler.Provider {
         override var supported = true
         override val owner = "org.opendrop.app"
         override val path = "Download/OpenDrop/"
         var version = "epoch-1"
         var current: DownloadsReconciler.Row? = DownloadsReconciler.Row(locator, 29, 30, owner,
-            path, "fixture.txt", "text/plain", pending = true, trashed = false, bytes.size.toLong())
+            path, pendingName, "text/plain", pending = true, trashed = false, bytes.size.toLong())
         var content = bytes
         var opens = 0
         var afterOpen: () -> Unit = {}
@@ -32,12 +34,13 @@ class DownloadsReconcilerTest {
     private fun capture(reconciler: DownloadsReconciler): DownloadsReconciler.RowIdentity? {
         val destination = DownloadsDestination { _, _ ->
             object : DownloadsDestination.PendingRow {
-                override val locator = this@DownloadsReconcilerTest.locator
+                override val identity = DownloadsReconciler.RowIdentity(locator, "epoch-1", 29L,
+                    "fixture.txt", "text/plain", pendingName)
                 override fun writeAndSync(write: (java.io.OutputStream) -> Unit) {
                     java.io.ByteArrayOutputStream().use(write)
                 }
                 override fun read() = bytes.inputStream()
-                override fun expose() = error("read-only test")
+                override fun expose(size: Long, digest: ByteArray) = error("read-only test")
             }
         }
         val lease = destination.stage("fixture.txt", "text/plain", bytes.size.toLong(), digest, bytes.inputStream())
@@ -47,10 +50,10 @@ class DownloadsReconcilerTest {
     @Test fun aFreshInstanceObservesOnlyExactBytesAndVisibility() {
         val provider = Fake()
         val identity = checkNotNull(capture(DownloadsReconciler(provider)))
-        assertEquals(DownloadsReconciler.RowIdentity(locator, "epoch-1", 29L, "fixture.txt", "text/plain"), identity)
+        assertEquals(DownloadsReconciler.RowIdentity(locator, "epoch-1", 29L, "fixture.txt", "text/plain", pendingName), identity)
         val restart = DownloadsReconciler(provider)
         assertEquals(DownloadsReconciler.Observation.MATCHED_PENDING, restart.observe(identity, bytes.size.toLong(), digest))
-        provider.current = provider.current!!.copy(pending = false, generationModified = 34)
+        provider.current = provider.current!!.copy(pending = false, name = "fixture.txt", generationModified = 34)
         assertEquals(DownloadsReconciler.Observation.MATCHED_VISIBLE, restart.observe(identity, bytes.size.toLong(), digest))
         assertNull(capture(restart))
     }
@@ -83,6 +86,34 @@ class DownloadsReconcilerTest {
             assertNull(reconciler.observe(identity, bytes.size.toLong(), digest))
         }
         assertEquals(0, provider.opens)
+    }
+
+    @Test fun anIdenticalReplacementCannotBecomeTheOriginalLeaseAtCapture() {
+        val p = Fake()
+        val r = DownloadsReconciler(p)
+        val original = p.current!!
+        for (row in listOf(original.copy(generationAdded = original.generationAdded + 1),
+            original.copy(owner = "other.app"),
+            original.copy(name = PendingDownloadName.create("fixture.txt")),
+            original.copy(name = "fixture.txt"))) {
+            p.current = row
+            assertNull(capture(r))
+        }
+        p.current = original
+        p.version = "different-volume-version"
+        assertNull(capture(r))
+        assertEquals(0, p.opens)
+    }
+
+    @Test fun stagingNamesAreDistinctBoundToExactFinalNameAndSafeForMediaStore() {
+        for (intended in listOf("notes.txt", "交付.txt", "archive", "a." + "b".repeat(245))) {
+            val first = PendingDownloadName.create(intended)
+            val next = PendingDownloadName.create(intended)
+            org.junit.Assert.assertNotEquals(first, next)
+            org.junit.Assert.assertTrue(first.length <= 160 && PendingDownloadName.matches(first, intended))
+            org.junit.Assert.assertFalse(PendingDownloadName.matches(first, intended + "x"))
+            org.junit.Assert.assertFalse(PendingDownloadName.matches(first + "/unsafe", intended))
+        }
     }
 
     @Test fun pendingSizeComesFromTheStoredBytesNotAnUnscannedColumn() {

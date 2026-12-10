@@ -13,7 +13,8 @@ class DownloadsDestinationTest {
     private fun digest(data: ByteArray = bytes) = MessageDigest.getInstance("SHA-256").digest(data)
 
     private class FakeRow : DownloadsDestination.PendingRow {
-        override val locator = DownloadsDestination.LocalRowLocator("external_primary", 123)
+        val locator = DownloadsDestination.LocalRowLocator("external_primary", 123)
+        override val identity = DownloadsReconciler.RowIdentity(locator, "epoch-1", 1, "fixture.txt", "text/plain", "private.txt")
         val steps = mutableListOf<String>()
         var disk = byteArrayOf()
         var corrupt = false
@@ -33,7 +34,7 @@ class DownloadsDestinationTest {
             return disk.inputStream()
         }
 
-        override fun expose() {
+        override fun expose(size: Long, digest: ByteArray) {
             steps += "expose"
             if (visibilityFails) throw DownloadsDestination.VisibilityUncertain()
         }
@@ -78,7 +79,7 @@ class DownloadsDestinationTest {
     @Test fun unsafeNameOrContentTypeFailsBeforeInsert() {
         val row = FakeRow()
         val target = destination(row)
-        for (name in listOf("../fixture", ".nomedia", "x\\y", "x\u0000", "é".repeat(128))) {
+        for (name in listOf("../fixture", ".nomedia", "trailing.", "x\\y", "x\u0000", "é".repeat(128))) {
             assertThrows(IllegalArgumentException::class.java) {
                 target.stage(name, "text/plain", bytes.size.toLong(), digest(), bytes.inputStream())
             }
