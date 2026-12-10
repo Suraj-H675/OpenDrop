@@ -46,7 +46,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android,x86_64-linux-android
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash apps/android/build-normal-jni.sh
-          gradle --no-daemon -p apps/android assembleNormalDebug testNormalDebugUnitTest lintNormalDebug
+          gradle --no-daemon -p apps/android assembleNormalDebug assembleNormalDebugAndroidTest testNormalDebugUnitTest lintNormalDebug
       - name: Inspect the effective package, capabilities, native code and debug signature
         shell: bash
         run: |
@@ -54,11 +54,17 @@ jobs:
           apk=apps/android/build/outputs/apk/normal/debug/OpenDropAndroid-normal-debug.apk
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/opendrop-manifest.xml"
           python3 .github/scripts/check-normal-apk.py "$apk" "$RUNNER_TEMP/opendrop-manifest.xml"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          testapk=apps/android/build/outputs/apk/androidTest/normal/debug/OpenDropAndroid-normal-debug-androidTest.apk
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          test "$("$analyzer" manifest application-id "$testapk")" = org.opendrop.app.test
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" verify "$apk"
+          "$signer" verify "$testapk"
+          printf 'INSPECTED_TEST_APK_SHA256=%s\n' "$(sha256sum "$testapk" | cut -d' ' -f1)" >> "$GITHUB_ENV"
           printf 'INSPECTED_APK_SHA256=%s\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Enable virtualization for this disposable runner user
         run: sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-      - name: Install and remove the inspected package on a disposable Android 15 emulator
+      - name: Verify clean install and scoped Downloads on a disposable Android 15 emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

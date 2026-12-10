@@ -33,6 +33,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         val output = Bundle()
         try {
             when (phase) {
+                "downloads-provider" -> verifyDownloadsProvider(targetContext)
                 "prepare" -> prepare()
                 "restart" -> verifyRestart()
                 else -> error("unknown instrumentation phase")
