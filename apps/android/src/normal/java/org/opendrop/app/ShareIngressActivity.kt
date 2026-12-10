@@ -189,6 +189,7 @@ class ShareIngressActivity : Activity() {
     }
 
     override fun onPause() {
+        bridge?.retireSas()
         resumedForInput = false
         invalidateRecipientInput()
         super.onPause()
@@ -196,6 +197,7 @@ class ShareIngressActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         // Another intent is never permission to finish a previous dialog's action.
+        bridge?.retireSas()
         invalidateRecipientInput()
         super.onNewIntent(intent)
     }
@@ -204,6 +206,13 @@ class ShareIngressActivity : Activity() {
         recipientChoices.invalidate()
         recoveryQuery.revoke()
     }
+
+    // Main thread only. Do not require Activity-window focus: its own AlertDialog
+    // legitimately owns it while the comparison is visible.
+    internal fun ownsGuestSas(requester: AndroidGuestBridge) =
+        resumedForInput && sending && bridge === requester &&
+            !isFinishing && !isDestroyed && !isChangingConfigurations &&
+            window.decorView.isAttachedToWindow
 
     private fun canChooseRecipient() =
         resumedForInput && !sending && !isFinishing && !isDestroyed && !isChangingConfigurations

@@ -2,11 +2,15 @@ package org.opendrop.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
+import android.view.WindowManager
 import android.widget.TextView
 import java.io.InputStream
 import java.net.InetAddress
@@ -15,8 +19,6 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** App-owned Android trust, ContentResolver and LAN-route boundary.
@@ -39,6 +41,7 @@ class AndroidGuestBridge internal constructor(
     ) : this(activity, shares, null, onDiagnostic)
 
     private val cancelled = AtomicBoolean(false)
+    private val sasDialog = SasDialogOwner<AlertDialog>(SystemClock::elapsedRealtime, 120_000L)
     // JNI compares this exact bridge-owned throwable. A provider exception,
     // even one of the same type or text during a stop, is not this signal.
     private val stoppedSource = java.io.IOException("Foreground source preparation stopped")
@@ -325,20 +328,29 @@ class AndroidGuestBridge internal constructor(
         activeParcel = null
     }
 
-    /** Synchronous JNI callback on a worker thread; genuine GUI button
-     * events are dispatched on the Activity main thread. The response is
-     * deliberately a one-time local human gesture, never from peer bytes.
-     */
+    private fun deviceAvailableForSas(): Boolean {
+        val keyguard = activity.getSystemService(KeyguardManager::class.java) ?: return false
+        val power = activity.getSystemService(PowerManager::class.java) ?: return false
+        return power.isInteractive && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
+    }
+
+    /** Synchronous JNI callback on the native worker. Only the exact main-thread
+     * dialog of this bridge can record an affirmative sender gesture. */
     fun confirmSas(code: String, fingerprint: String): Boolean {
-        if (cancelled.get() || code.length != 11 || fingerprint.length != 64) return false
-        val finished = CountDownLatch(1)
-        val accepted = AtomicBoolean(false)
+        if (Looper.myLooper() === Looper.getMainLooper() || cancelled.get() ||
+            code.length != 11 || fingerprint.length != 64
+        ) return false
+        val owner = activity as? ShareIngressActivity ?: return false
+        val action = sasDialog.begin() ?: return false
+        // This reference is accessed exclusively inside main-thread runnables.
         var dialog: AlertDialog? = null
-        activity.runOnUiThread {
-            if (cancelled.get() || activity.isFinishing || activity.isDestroyed) {
-                finished.countDown()
-            } else {
-                val details = TextView(activity).apply {
+        try {
+            owner.runOnUiThread {
+                if (!sasDialog.pending(action) || !owner.ownsGuestSas(this) || !deviceAvailableForSas()) {
+                    sasDialog.decline(action)
+                    return@runOnUiThread
+                }
+                val details = TextView(owner).apply {
                     text = "Compare the code with the receiving device.\n\n" +
                         code + "\n\nPeer key:\n" + fingerprint +
                         "\n\nChoose Codes match ONLY when both humans confirm."
@@ -346,30 +358,45 @@ class AndroidGuestBridge internal constructor(
                     setPadding(24, 16, 24, 16)
                     setTextIsSelectable(true)
                 }
-                dialog = AlertDialog.Builder(activity)
+                val candidate = AlertDialog.Builder(owner)
                     .setTitle("Verify guest device")
                     .setView(details)
-                    .setPositiveButton("Codes match") { _, _ ->
-                        if (!cancelled.get()) accepted.set(true)
-                        finished.countDown()
+                    .setPositiveButton("Codes match") { shown, _ ->
+                        if (shown !is AlertDialog || !shown.isShowing) return@setPositiveButton
+                        val decor = shown.window?.decorView ?: return@setPositiveButton
+                        // The dialog, not the Activity window behind it, owns focus.
+                        if (decor.isAttachedToWindow && decor.hasWindowFocus() &&
+                            owner.ownsGuestSas(this) && deviceAvailableForSas()
+                        ) {
+                            sasDialog.match(action, shown)
+                        }
                     }
-                    .setNegativeButton("Codes differ") { _, _ -> finished.countDown() }
-                    .setOnCancelListener { finished.countDown() }
+                    .setNegativeButton("Codes differ") { _, _ -> sasDialog.decline(action) }
                     .create()
-                dialog?.show()
+                if (!sasDialog.bind(action, candidate)) return@runOnUiThread
+                dialog = candidate
+                candidate.setOnDismissListener { sasDialog.decline(action) }
+                try {
+                    if (sasDialog.pending(action)) candidate.show()
+                } catch (_: WindowManager.BadTokenException) {
+                    sasDialog.decline(action)
+                }
             }
+            while (sasDialog.pending(action) && !cancelled.get()) {
+                if (action.awaitSlice()) break
+            }
+            return deviceAvailableForSas() && sasDialog.take(action) && !cancelled.get()
+        } finally {
+            sasDialog.finish(action)
+            owner.runOnUiThread { dialog?.dismiss() }
         }
-        val end = SystemClock.elapsedRealtime() + 120_000L
-        while (!cancelled.get() && SystemClock.elapsedRealtime() < end) {
-            if (finished.await(250, TimeUnit.MILLISECONDS)) break
-        }
-        activity.runOnUiThread { dialog?.dismiss() }
-        return !cancelled.get() && finished.count == 0L && accepted.get() &&
-            SystemClock.elapsedRealtime() < end
     }
+
+    internal fun retireSas() = sasDialog.retire()
 
     fun cancel() {
         val wasStopped = cancelled.getAndSet(true)
+        retireSas()
         // Native I/O may own a duplicated descriptor. Revoke only this bridge's worker.
         try {
             GuestNative.cancelFor(this)
