@@ -9,6 +9,7 @@ import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.security.MessageDigest
 
@@ -48,7 +49,20 @@ internal object ReceivedFilesProviderChecks {
     }
 
     private fun requireNativeCatalog(app: Context, expectedRows: Int) {
-        val native = ReceivedFilesNative.catalogPage(app.filesDir.path, "")
+        val native = try {
+            ReceivedFilesNative.catalogPage(app.filesDir.path, "")
+        } catch (problem: FileNotFoundException) {
+            val stage = when (problem.message) {
+                "catalog-app-root-invalid", "catalog-app-root-unavailable",
+                "catalog-object-directory-missing", "catalog-object-directory-unavailable",
+                "catalog-journal-path-alias", "catalog-journal-cannot-open",
+                "catalog-journal-read-only-error", "catalog-journal-io-error",
+                "catalog-journal-database-error", "catalog-journal-metadata-rejected",
+                "catalog-committed-row-invalid" -> problem.message
+                else -> "native catalog refused storage without a recognized category"
+            }
+            throw AssertionError(stage)
+        }
             ?: throw AssertionError("native app-private catalog returned no result")
         requireCheck(native.size == 5 * expectedRows, "native catalog did not return the expected rows")
     }

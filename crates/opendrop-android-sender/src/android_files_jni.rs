@@ -21,7 +21,22 @@ use std::{
 
 const JOURNAL_FILE: &str = "journal.sqlite";
 
-fn surface(root: &str) -> Result<Option<(AndroidInboxCatalog, ReceivedStorage)>, Error> {
+// Fixed categories only: never return an app path, SQL, or receipt metadata
+// to the Java bridge as part of an error message.
+fn catalog_failure(error: &Error, fallback: &'static str) -> &'static str {
+    match error {
+        Error::Database(error) => match error.sqlite_error().map(|code| code.extended_code) {
+            Some(1550) => "catalog-journal-path-alias", // SQLITE_CANTOPEN_SYMLINK
+            Some(code) if code & 0xff == 14 => "catalog-journal-cannot-open", // SQLITE_CANTOPEN
+            Some(code) if code & 0xff == 8 => "catalog-journal-read-only-error", // SQLITE_READONLY
+            Some(code) if code & 0xff == 10 => "catalog-journal-io-error", // SQLITE_IOERR
+            _ => "catalog-journal-database-error",
+        },
+        _ => fallback,
+    }
+}
+
+fn surface(root: &str) -> Result<Option<(AndroidInboxCatalog, ReceivedStorage)>, &'static str> {
     // Kotlin supplies Context.filesDir, not an Intent, peer or provider path.
     // Protect the known root and leaf anyway. Do not invent an app location.
     let path = Path::new(root);
@@ -32,14 +47,14 @@ fn surface(root: &str) -> Result<Option<(AndroidInboxCatalog, ReceivedStorage)>,
             .components()
             .any(|p| !matches!(p, Component::RootDir | Component::Normal(_)))
     {
-        return Err(Error::Unauthorized);
+        return Err("catalog-app-root-invalid");
     }
     let dir: File = open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(io::Error::from)?
+    .map_err(|_| "catalog-app-root-unavailable")?
     .into();
     let journal_path = path.join(INBOX_DIRECTORY).join(JOURNAL_FILE);
     let storage = match ReceivedStorage::open_existing(&dir) {
@@ -49,15 +64,15 @@ fn surface(root: &str) -> Result<Option<(AndroidInboxCatalog, ReceivedStorage)>,
             // because Android Files browsed its root.
             return match std::fs::symlink_metadata(journal_path) {
                 Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
-                _ => Err(e.into()),
+                _ => Err("catalog-object-directory-missing"),
             };
         }
-        Err(e) => return Err(e.into()),
+        Err(_) => return Err("catalog-object-directory-unavailable"),
     };
     match AndroidInboxCatalog::open_app_journal(&journal_path) {
         Ok(journal) => Ok(Some((journal, storage))),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        Err(error) => Err(catalog_failure(&error, "catalog-journal-metadata-rejected")),
     }
 }
 
@@ -103,9 +118,19 @@ pub extern "system" fn Java_org_opendrop_app_ReceivedFilesNative_catalogPage(
         } else {
             Some(TransferId::parse(&cursor).ok()?)
         };
-        let records = match surface(&root).ok()? {
-            Some((journal, _)) => journal.page_after(cursor.as_ref()).ok()?,
-            None => Vec::new(),
+        let result = match surface(&root) {
+            Ok(Some((journal, _))) => journal
+                .page_after(cursor.as_ref())
+                .map_err(|error| catalog_failure(&error, "catalog-committed-row-invalid")),
+            Ok(None) => Ok(Vec::new()),
+            Err(issue) => Err(issue),
+        };
+        let records = match result {
+            Ok(records) => records,
+            Err(issue) => {
+                let _ = env.throw_new("java/io/FileNotFoundException", issue);
+                return None;
+            }
         };
         encode(&mut env, records)
     };

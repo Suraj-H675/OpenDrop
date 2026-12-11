@@ -70,6 +70,8 @@ private class AndroidReceivedFilesCatalog(private val root: String) : ReceivedFi
         action()
     } catch (_: LinkageError) {
         throw inboxUnavailable()
+    } catch (_: FileNotFoundException) {
+        throw inboxUnavailable()
     }
 }
 
