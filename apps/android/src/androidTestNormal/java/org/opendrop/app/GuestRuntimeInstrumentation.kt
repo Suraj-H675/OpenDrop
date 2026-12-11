@@ -44,12 +44,12 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                     verifyDownloadsRestart(targetContext)
                 }
                 "received-files-provider" -> {
-                    checkpoint = "prepared-synthetic-files-journal"
-                    ReceivedFilesProviderChecks.prepare(targetContext)
+                    ReceivedFilesProviderChecks.prepare(targetContext) { checkpoint = it }
                 }
                 "received-files-restart" -> {
-                    checkpoint = "received-files-after-restart"
-                    ReceivedFilesProviderChecks.checkVisibleAndReadOnly(targetContext)
+                    ReceivedFilesProviderChecks.checkVisibleAndReadOnly(targetContext) {
+                        checkpoint = "after-restart-" + it
+                    }
                 }
                 "prepare" -> prepare()
                 "restart" -> verifyRestart()

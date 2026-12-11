@@ -35,10 +35,11 @@ internal object ReceivedFilesProviderChecks {
     private fun visible(app: Context): Map<String, String> {
         val id = DocumentsContract.Document.COLUMN_DOCUMENT_ID
         val name = DocumentsContract.Document.COLUMN_DISPLAY_NAME
-        return checkNotNull(app.contentResolver.query(
+        val cursor = app.contentResolver.query(
             DocumentsContract.buildChildDocumentsUri(authority, rootId),
             arrayOf(id, name), null, null, null,
-        )).use { rows ->
+        ) ?: throw AssertionError("registered provider returned no child cursor")
+        return cursor.use { rows ->
             buildMap {
                 while (rows.moveToNext()) requireCheck(put(rows.getString(0), rows.getString(1)) == null,
                     "no duplicate document ID")
@@ -46,10 +47,21 @@ internal object ReceivedFilesProviderChecks {
         }
     }
 
-    fun prepare(app: Context) {
+    private fun requireNativeCatalog(app: Context, expectedRows: Int) {
+        val native = ReceivedFilesNative.catalogPage(app.filesDir.path, "")
+            ?: throw AssertionError("native app-private catalog returned no result")
+        requireCheck(native.size == 5 * expectedRows, "native catalog did not return the expected rows")
+    }
+
+    fun prepare(app: Context, checkpoint: (String) -> Unit) {
+        checkpoint("new-files-root")
         val dir = fixtureRoot(app)
-        requireCheck(!dir.exists() && visible(app).isEmpty() && !dir.exists(),
-            "empty Files browse is read-only")
+        requireCheck(!dir.exists(), "fresh fixture inbox is absent")
+        checkpoint("empty-native-catalog")
+        requireNativeCatalog(app, 0)
+        checkpoint("empty-provider-query")
+        requireCheck(visible(app).isEmpty() && !dir.exists(), "empty Files browse is read-only")
+        checkpoint("create-private-files-fixture")
         val staging = File(dir, "staging")
         val objects = File(dir, "objects")
         requireCheck(dir.mkdir() && staging.mkdir() && objects.mkdir(), "new private fixture layout only")
@@ -78,17 +90,23 @@ internal object ReceivedFilesProviderChecks {
             val bad = bytes.copyOf().apply { this[0] = 0 }
             entry(wrong, bad, bytes, "committed")
         }
-        checkVisibleAndReadOnly(app)
+        checkVisibleAndReadOnly(app, checkpoint)
     }
 
-    fun checkVisibleAndReadOnly(app: Context) {
+    fun checkVisibleAndReadOnly(app: Context, checkpoint: (String) -> Unit) {
+        checkpoint("committed-native-catalog")
+        requireNativeCatalog(app, 3)
+        checkpoint("committed-provider-query")
         val rows = visible(app)
         requireCheck(rows.keys == setOf(first, second, wrong) && rows.values.all { it == "same-name.txt" },
             "only committed rows, duplicate names do not collide")
         val resolver = app.contentResolver
         fun uri(id: String) = DocumentsContract.buildDocumentUri(authority, id)
-        fun read(id: String): ByteArray =
-            ParcelFileDescriptor.AutoCloseInputStream(checkNotNull(resolver.openFileDescriptor(uri(id), "r")))
+        fun read(id: String, step: String): ByteArray {
+            checkpoint(step)
+            val descriptor = resolver.openFileDescriptor(uri(id), "r")
+                ?: throw AssertionError("registered provider returned no file descriptor")
+            return ParcelFileDescriptor.AutoCloseInputStream(descriptor)
                 .use {
                     if (Build.VERSION.SDK_INT >= 30) {
                         val flags = Os.fcntlInt(it.fd, OsConstants.F_GETFL, 0)
@@ -97,14 +115,18 @@ internal object ReceivedFilesProviderChecks {
                     }
                     it.readBytes()
                 }
+        }
         fun refused(id: String, mode: String, signal: CancellationSignal? = null): Boolean =
             runCatching { resolver.openFileDescriptor(uri(id), mode, signal)?.use { true } ?: false }
                 .getOrDefault(false).not()
-        requireCheck(read(first).contentEquals(bytes) && read(second).isEmpty(), "actual exact bytes, including zero bytes")
+        requireCheck(read(first, "open-non-empty-file").contentEquals(bytes) &&
+            read(second, "open-empty-file").isEmpty(), "actual exact bytes, including zero bytes")
+        checkpoint("refuse-writes-pending-invalid-and-cancelled")
         requireCheck(refused(first, "w") && refused(first, "rw"), "Files rejects write or truncate")
         requireCheck(refused(pending, "r") && refused(wrong, "r"), "hidden intent and wrong bytes cannot open")
         requireCheck(refused("../staging/" + pending, "r"), "non-document ID cannot open")
         requireCheck(refused(first, "r", CancellationSignal().apply { cancel() }), "cancelled open refused")
-        requireCheck(read(first).contentEquals(bytes), "refusals did not change exact object")
+        requireCheck(read(first, "reread-after-refusals").contentEquals(bytes),
+            "refusals did not change exact object")
     }
 }
