@@ -80,12 +80,25 @@ internal object ReceivedFilesProviderChecks {
         val objects = File(dir, "objects")
         requireCheck(dir.mkdir() && staging.mkdir() && objects.mkdir(), "new private fixture layout only")
         for (privateDir in listOf(dir, staging, objects)) Os.chmod(privateDir.path, 0b111000000)
-        val file = File(dir, "journal.sqlite")
-        requireCheck(file.createNewFile(), "new synthetic journal only")
-        Os.chmod(file.path, 0b110000000)
-        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+        // Use framework SQLite only to build an inert source fixture. The
+        // product JNI links a distinct SQLite: never have both implementations
+        // open the same database in this process.
+        val fixture = File(dir, "fixture-writer.sqlite")
+        requireCheck(fixture.createNewFile(), "new synthetic journal only")
+        Os.chmod(fixture.path, 0b110000000)
+        SQLiteDatabase.openDatabase(fixture.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
             db.execSQL("CREATE TABLE transfers (id TEXT PRIMARY KEY,peer TEXT,manifest TEXT,name TEXT," +
                 "bytes INTEGER,sha TEXT,phase TEXT,destination_ref TEXT)")
+        }
+        val flags = SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
+        SQLiteDatabase.openDatabase(fixture.path, null, flags).use { db ->
+            checkpoint("writer-journal-wal")
+            db.rawQuery("PRAGMA journal_mode", null).use { mode ->
+                requireCheck(mode.moveToFirst() && mode.getString(0) == "wal",
+                    "fixture journal uses WAL")
+            }
+            val beforeRows = fixture.readBytes()
+
             fun entry(id: String, actual: ByteArray, expected: ByteArray, phase: String) {
                 val obj = File(objects, id)
                 requireCheck(obj.createNewFile(), "new synthetic object only")
@@ -103,7 +116,19 @@ internal object ReceivedFilesProviderChecks {
             entry(pending, bytes, bytes, "intent")
             val bad = bytes.copyOf().apply { this[0] = 0 }
             entry(wrong, bad, bytes, "committed")
+            checkpoint("snapshot-uncheckpointed-wal")
+            val wal = File(dir, "fixture-writer.sqlite-wal")
+            requireCheck(fixture.readBytes().contentEquals(beforeRows) && wal.length() > 32,
+                "the records are in the WAL, not the main file")
+            // This test has one idle writer and no other access to its fixture.
+            // Keep the matching DB/WAL pair; never copy a live shared-memory file.
+            val journal = File(dir, "journal.sqlite")
+            val journalWal = File(dir, "journal.sqlite-wal")
+            fixture.copyTo(journal)
+            wal.copyTo(journalWal)
+            for (file in listOf(journal, journalWal)) Os.chmod(file.path, 0b110000000)
         }
+        requireCheck(SQLiteDatabase.deleteDatabase(fixture), "remove the test-only source journal")
         checkVisibleAndReadOnly(app, checkpoint)
     }
 
