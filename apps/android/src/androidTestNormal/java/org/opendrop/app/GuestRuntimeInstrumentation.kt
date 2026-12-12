@@ -73,7 +73,10 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                 append("S1E_ANDROID_ART_PASS:")
                 append(phase)
                 moveSupport?.let { append("\nS1E_ANDROID_PRIVATE_INBOX_MOVE:").append(it) }
-                restartWitness?.let { append("\nS1E_ANDROID_FILE_JOURNAL_RESTART:").append(it) }
+                restartWitness?.let {
+                    append("\nS1E_ANDROID_FILE_JOURNAL_RESTART:").append(it)
+                    append("\nS1E_ANDROID_OWNED_NATIVE_INBOX:").append(it)
+                }
             })
             finish(Activity.RESULT_OK, output)
         } catch (problem: Throwable) {

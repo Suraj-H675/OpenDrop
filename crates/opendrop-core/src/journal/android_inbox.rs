@@ -137,6 +137,93 @@ mod tests {
     use super::*;
     use crate::journal::Journal;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_receive_journal_uses_private_wal_and_never_opens_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.sqlite");
+        let db = Journal::open_android_inbox(&journal).unwrap();
+        let mode: String = db
+            .db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let sync: u32 = db
+            .db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 2);
+        assert_eq!(
+            std::fs::metadata(&journal).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert!(AndroidInboxCatalog::open_app_journal(&journal)
+            .unwrap()
+            .page_after(None)
+            .unwrap()
+            .is_empty());
+        drop(db);
+
+        let alias = dir.path().join("alias.sqlite");
+        std::os::unix::fs::symlink(&journal, &alias).unwrap();
+        assert!(Journal::open_android_inbox(&alias).is_err());
+        assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_native_reopen_preserves_exact_unresolved_private_intent() {
+        use crate::journal::Phase;
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("journal.sqlite");
+        let offer = FileOffer {
+            id: TransferId::parse(&"1".repeat(32)).unwrap(),
+            peer: KeyFingerprint::parse(&"a".repeat(64)).unwrap(),
+            manifest: Sha256Digest::parse(&"b".repeat(64)).unwrap(),
+            name: "inert-native-fixture".into(),
+            bytes: 17,
+            sha256: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
+        };
+        let reference = format!("{PREFIX}{}:1:2", "e".repeat(32));
+        let mut journal = Journal::open_android_inbox(&path).unwrap();
+        journal.reserve(&offer).unwrap();
+        journal.record_commit_intent(&offer, &reference).unwrap();
+        let original = std::fs::metadata(&path).unwrap();
+        drop(journal);
+
+        let journal = Journal::open_android_inbox(&path).unwrap();
+        let reopened = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (reopened.dev(), reopened.ino()),
+            (original.dev(), original.ino())
+        );
+        assert_eq!(reopened.mode() & 0o7777, 0o600);
+        let mode: String = journal
+            .db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let sync: u32 = journal
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!((mode.as_str(), sync), ("wal", 2));
+
+        let snapshot = journal.lookup(&offer).unwrap().unwrap();
+        assert_eq!(snapshot.phase, Phase::CommitIntent);
+        assert_eq!(
+            snapshot.destination_ref.as_deref(),
+            Some(reference.as_str())
+        );
+        assert!(snapshot.receipt.is_none());
+        assert!(AndroidInboxCatalog::open_app_journal(&path)
+            .unwrap()
+            .page_after(None)
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn catalog_excludes_pending_and_other_destinations_and_refuses_reused_objects() {
         let root = tempfile::tempdir().unwrap();

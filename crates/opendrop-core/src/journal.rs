@@ -229,7 +229,24 @@ impl Journal {
         require_private_journal(path)?;
         // On Windows the packaged-app ACL/storage boundary must be validated
         // in a native test. The Linux permission check cannot prove that.
-        let db = Connection::open(path)?;
+        Self::initialize(Connection::open(path)?)
+    }
+
+    /// Only the trusted native Android receiver calls this, using its own
+    /// pinned credential-encrypted directory, never a peer-selected path.
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    #[doc(hidden)]
+    pub fn open_android_inbox(path: &Path) -> Result<Self, Error> {
+        require_private_journal(path)?;
+        Self::initialize(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?)
+    }
+
+    fn initialize(db: Connection) -> Result<Self, Error> {
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;

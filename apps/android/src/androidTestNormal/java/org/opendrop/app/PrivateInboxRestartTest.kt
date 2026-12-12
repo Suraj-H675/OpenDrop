@@ -11,6 +11,7 @@ import android.system.OsConstants
 import android.system.StructStat
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 
 /**
@@ -44,6 +45,7 @@ internal object PrivateInboxRestartTest {
     }
 
     @JvmStatic private external fun moveAndSync(root: String): Int
+    @JvmStatic private external fun qualifyNativeJournal(root: String, fresh: Boolean): Int
 
     private class Layout(app: Context) {
         val root = File(app.filesDir, rootName)
@@ -51,6 +53,7 @@ internal object PrivateInboxRestartTest {
         val staging = File(inbox, "staging")
         val objects = File(inbox, "objects")
         val journal = File(inbox, "journal.sqlite")
+        val native = File(root, "opendrop-ci-native-inbox-v1")
         val directories = listOf(root, inbox, staging, objects)
     }
 
@@ -59,6 +62,8 @@ internal object PrivateInboxRestartTest {
     }
 
     private data class IntentRow(val id: String, val phase: String, val reference: String)
+    private data class NativeJournalIdentity(val device: Long, val journal: Long, val writer: Long)
+
 
     private fun requireCheck(ok: Boolean, name: String) {
         if (!ok) throw AssertionError(name)
@@ -76,6 +81,7 @@ internal object PrivateInboxRestartTest {
             checkOwnedDirectory(dir)
         }
 
+        val rustJournal = checkNative(layout, fresh = true)
         val staged = ids.associateWith { id ->
             val source = File(layout.staging, id)
             requireCheck(source.createNewFile(), "new fixture stage required")
@@ -97,9 +103,12 @@ internal object PrivateInboxRestartTest {
             transaction(db) {
                 db.execSQL("CREATE TABLE transfers (id TEXT PRIMARY KEY, peer TEXT, manifest TEXT, " +
                     "name TEXT, bytes INTEGER, sha TEXT, phase TEXT, destination_ref TEXT)")
-                db.execSQL("CREATE TABLE fixture_writer (pid INTEGER NOT NULL, started INTEGER NOT NULL)")
-                db.execSQL("INSERT INTO fixture_writer VALUES (?,?)",
-                    arrayOf(Process.myPid(), Process.getStartElapsedRealtime()))
+                db.execSQL("CREATE TABLE fixture_writer (pid INTEGER NOT NULL, started INTEGER NOT NULL, " +
+                    "native_device INTEGER NOT NULL, native_journal INTEGER NOT NULL, native_writer INTEGER NOT NULL)")
+                db.execSQL("INSERT INTO fixture_writer VALUES (?,?,?,?,?)", arrayOf(
+                    Process.myPid(), Process.getStartElapsedRealtime(), rustJournal.device,
+                    rustJournal.journal, rustJournal.writer,
+                ))
                 for (id in ids) {
                     db.execSQL("INSERT INTO transfers VALUES (?,?,?,?,?,?,?,?)", arrayOf(
                         id, peer, manifest, expectedName, payload.size, digest, "intent",
@@ -128,11 +137,15 @@ internal object PrivateInboxRestartTest {
         requireCheck(ReceivedFilesNative.catalogPage(layout.root.path, "")?.isEmpty() == true,
             "uncommitted objects remain hidden in the new process")
 
+        val rustJournal = checkNative(layout, fresh = false)
         openJournal(layout).use { db ->
-            db.rawQuery("SELECT pid,started FROM fixture_writer", null).use {
+            db.rawQuery("SELECT pid,started,native_device,native_journal,native_writer FROM fixture_writer",
+                null).use {
                 requireCheck(it.moveToFirst() && it.getInt(0) != Process.myPid() &&
-                    it.getLong(1) < Process.getStartElapsedRealtime() && !it.moveToNext(),
+                    it.getLong(1) < Process.getStartElapsedRealtime(),
                     "fixture recovery did not start in a distinct Android process")
+                requireCheck(NativeJournalIdentity(it.getLong(2), it.getLong(3), it.getLong(4)) == rustJournal &&
+                    !it.moveToNext(), "native journal and writer lease did not reopen the same inodes")
             }
             requireCheck(rows(db) == ids.map { IntentRow(it, "intent", before.getValue(it).reference(it)) },
                 "original exact intent rows were not retained")
@@ -162,6 +175,32 @@ internal object PrivateInboxRestartTest {
                 stat.st_dev == before.getValue(exact).device && stat.st_ino == before.getValue(exact).inode &&
                 input.readBytes().contentEquals(payload), "normal readback must be exact and read-only")
         }
+    }
+
+    private fun checkNative(layout: Layout, fresh: Boolean): NativeJournalIdentity {
+        if (fresh) {
+            requireCheck(layout.native.mkdir(), "fresh separate native journal root required")
+            Os.chmod(layout.native.path, privateDirectory)
+        }
+        checkOwnedDirectory(layout.native)
+        requireCheck(qualifyNativeJournal(layout.native.path, fresh) == 1,
+            "Rust writer/lease qualification did not complete")
+        val inbox = File(layout.native, inboxName)
+        checkOwnedDirectory(inbox)
+        val journal = File(inbox, "journal.sqlite")
+        val writer = File(inbox, "writer.lock")
+        val file = Os.lstat(journal.path)
+        val lock = Os.lstat(writer.path)
+        requireCheck(file.st_dev == lock.st_dev && listOf(file, lock).all {
+            OsConstants.S_ISREG(it.st_mode) && it.st_uid == Process.myUid() &&
+                it.st_nlink == 1L && it.st_mode and permissionMask == privateFile
+        }, "native journal or writer lease lost its app-owned identity")
+        // Native writer and catalog are already closed before this plain read.
+        val header = ByteArray(20)
+        RandomAccessFile(journal, "r").use { it.readFully(header) }
+        requireCheck(header[18] == 2.toByte() && header[19] == 2.toByte(),
+            "native journal is not persisted in SQLite WAL mode")
+        return NativeJournalIdentity(file.st_dev, file.st_ino, lock.st_ino)
     }
 
     private fun settleFixture(db: SQLiteDatabase, layout: Layout): Int = transaction(db) {

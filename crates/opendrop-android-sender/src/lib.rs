@@ -35,6 +35,11 @@ mod android_jni;
     not(feature = "offline-smoke"),
     any(target_os = "android", all(test, target_os = "linux"))
 ))]
+mod android_storage_root;
+#[cfg(all(
+    not(feature = "offline-smoke"),
+    any(target_os = "android", all(test, target_os = "linux"))
+))]
 mod received_storage;
 
 #[cfg(all(feature = "offline-smoke", feature = "hosted-guest-fixture"))]

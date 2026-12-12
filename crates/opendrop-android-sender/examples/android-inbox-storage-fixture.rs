@@ -1,10 +1,17 @@
 //! Local filesystem capability check loaded only by Android instrumentation.
 //! This is not an OpenDrop receipt, consent, peer, network or app entry point.
 #[cfg(target_os = "android")]
+#[path = "../src/android_storage_root.rs"]
+mod android_storage_root;
+#[cfg(target_os = "android")]
+#[path = "../src/owned_inbox.rs"]
+mod owned_inbox;
+
+#[cfg(target_os = "android")]
 mod android_fixture {
     use jni::{
         objects::{JClass, JString},
-        sys::jint,
+        sys::{jboolean, jint, JNI_TRUE},
         JNIEnv,
     };
     use rustix::fs::{fsync, mkdirat, open, openat, renameat_with, Mode, OFlags, RenameFlags};
@@ -166,6 +173,65 @@ mod android_fixture {
         };
         let path: String = java.into();
         move_restart_fixture(Path::new(&path)).map_or(IO_FIXTURE, |()| SUPPORTED)
+    }
+
+    fn qualify_owned_native_journal(root: &Path, fresh: bool) -> Result<(), opendrop_core::Error> {
+        use crate::android_storage_root::{pin_app_files_root, INBOX_DIRECTORY};
+        use crate::owned_inbox::{open_owned_inbox, JOURNAL_FILE};
+        use opendrop_core::journal::{AndroidInboxCatalog, Journal};
+        use opendrop_core::Error;
+        if !root.is_absolute()
+            || root.file_name().and_then(|name| name.to_str())
+                != Some("opendrop-ci-native-inbox-v1")
+        {
+            return Err(Error::Unauthorized);
+        }
+        private_dir(root)?;
+        // SQLite NOFOLLOW will also reject Android's platform-managed
+        // app-data ancestor alias. Resolve only via the same pinned-root
+        // path as the actual writer and normal Files reader.
+        let (_root_descriptor, canonical) = pin_app_files_root(root)?;
+        let path = canonical.join(INBOX_DIRECTORY).join(JOURNAL_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !fresh && meta.is_file() => {}
+            Err(e) if fresh && e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(Error::InvalidState),
+        }
+        // Same storage open/lease and actual native Journal used by the
+        // dormant application consumer. This fixture has no owner object,
+        // grant, trust data or receipt.
+        let owned = open_owned_inbox(root, || Ok(()), Journal::open_android_inbox)?;
+        owned.revalidate()?;
+        owned.journal.visibility()?;
+        let contended = open_owned_inbox(root, || Ok(()), |_| Err::<(), _>(Error::InvalidState));
+        if !matches!(contended, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            return Err(Error::InvalidState);
+        }
+        owned.revalidate()?;
+        drop(owned);
+        if !AndroidInboxCatalog::open_app_journal(&path)?
+            .page_after(None)?
+            .is_empty()
+        {
+            return Err(Error::InvalidState);
+        }
+        Ok(())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_opendrop_app_PrivateInboxRestartTest_qualifyNativeJournal(
+        mut env: JNIEnv<'_>,
+        _: JClass<'_>,
+        root: JString<'_>,
+        fresh: jboolean,
+    ) -> jint {
+        let Ok(java) = env.get_string(&root) else {
+            return IO_FIXTURE;
+        };
+        let path: String = java.into();
+        qualify_owned_native_journal(Path::new(&path), fresh == JNI_TRUE)
+            .map_or(IO_FIXTURE, |()| SUPPORTED)
     }
 
     #[no_mangle]
