@@ -7,7 +7,7 @@ use super::{display_nearby_diagnostic as status, QtForeground, UI_EVENT_POLL};
 use opendrop_android_sender::{
     linux_one_time::{
         AwakeEpoch, ForegroundGuestOwner, LinuxAwaitPeer, LinuxPairing, OneTimeGuest,
-        OneTimeOutcome,
+        OneTimeOutcome, ReceiptOnly,
     },
     linux_source::SelectedSource,
     SendError,
@@ -23,12 +23,14 @@ use std::{
         mpsc, Arc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 extern "C" {
     fn opendrop_qt_outgoing_start() -> i32;
     fn opendrop_qt_outgoing_live() -> i32;
     fn opendrop_qt_outgoing_action() -> i32;
+    fn opendrop_qt_outgoing_receipt(remaining_ms: i32) -> i32;
     fn opendrop_qt_outgoing_path(profile: i32, out: *mut c_char, len: usize) -> i32;
     fn opendrop_qt_outgoing_stage(choosing: i32);
     fn opendrop_qt_outgoing_clear_peers();
@@ -39,8 +41,45 @@ enum Event {
     Peers(Vec<(usize, String)>),
     Compare(Box<LinuxPairing>, mpsc::Sender<LinuxAwaitPeer>),
     Offering,
+    ReceiptAvailable(ReceiptAction),
     Done(Outcome),
 }
+const CHECK_RECEIPT: i32 = -2;
+
+struct ReceiptAction {
+    until: Instant,
+    command: mpsc::SyncSender<()>,
+}
+
+impl ReceiptAction {
+    fn remaining_ms(&self) -> Option<i32> {
+        let remaining = self.until.checked_duration_since(Instant::now())?;
+        i32::try_from(remaining.as_millis())
+            .ok()
+            .filter(|ms| *ms > 0)
+    }
+
+    fn forward(self, live: impl FnOnce() -> bool) -> bool {
+        self.remaining_ms().is_some() && live() && self.command.try_send(()).is_ok()
+    }
+}
+
+fn wait_for_receipt_action(
+    rx: &mpsc::Receiver<()>,
+    mut remaining: impl FnMut() -> Option<Duration>,
+) -> bool {
+    loop {
+        let Some(left) = remaining().filter(|left| !left.is_zero()) else {
+            return false;
+        };
+        match rx.recv_timeout(left.min(UI_EVENT_POLL)) {
+            Ok(()) => return remaining().is_some_and(|left| !left.is_zero()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Delivered,
@@ -131,7 +170,7 @@ fn worker(
     {
         return Outcome::Failed("Sharing window closed.");
     }
-    let socket = match discovery::choose_and_connect(active, awake, &choice, |rows| {
+    let (socket, receipt_route) = match discovery::choose_and_connect(active, awake, &choice, |rows| {
         queue.send(Event::Peers(rows)).map_err(|_| std::io::Error::other("owner stopped"))
     }) {
         Ok(s) => s,
@@ -168,7 +207,48 @@ fn worker(
     if queue.send(Event::Offering).is_err() {
         return Outcome::Failed("Sharing window closed.");
     }
-    send_result(session.send_one(source))
+    match session.send_one(source) {
+        Ok(OneTimeOutcome::Uncertain(query)) => {
+            wait_for_receipt(query, receipt_route, active, awake, queue)
+        }
+        other => send_result(other),
+    }
+}
+
+fn wait_for_receipt(
+    query: ReceiptOnly,
+    route: discovery::SelectedReceiptRoute,
+    active: &AtomicBool,
+    awake: &AwakeEpoch,
+    queue: &mpsc::Sender<Event>,
+) -> Outcome {
+    let sampled = Instant::now();
+    let Ok(left) = query.remaining() else {
+        return Outcome::Unknown;
+    };
+    let (command, signal) = mpsc::sync_channel(1);
+    if !active.load(Ordering::Acquire)
+        || !awake.is_current()
+        || queue
+            .send(Event::ReceiptAvailable(ReceiptAction {
+                until: sampled + left,
+                command,
+            }))
+            .is_err()
+    {
+        return Outcome::Unknown;
+    }
+    if !wait_for_receipt_action(&signal, || {
+        (active.load(Ordering::Acquire) && awake.is_current())
+            .then(|| query.remaining().ok())
+            .flatten()
+    }) {
+        return Outcome::Unknown;
+    }
+    match query.query_once(|window| route.reconnect(active, awake, window)) {
+        Ok(_) => Outcome::Delivered,
+        Err(_) => Outcome::Unknown,
+    }
 }
 
 // Drop exactly the non-cloneable owner from the original session, whether
@@ -259,6 +339,7 @@ pub(super) fn run() -> Result<(), &'static str> {
     // As soon as a Qt confirmation goes back to the worker, assume delivery
     // could be unknown on cancellation (Offering may still be in the queue).
     let mut may_have_offered = false;
+    let mut receipt_action: Option<ReceiptAction> = None;
     let result = loop {
         if !qt.poll() {
             break None;
@@ -271,7 +352,14 @@ pub(super) fn run() -> Result<(), &'static str> {
             });
         }
         let clicked = unsafe { opendrop_qt_outgoing_action() };
-        if clicked > 0 && choices.send(clicked as usize).is_ok() {
+        if clicked == CHECK_RECEIPT {
+            if receipt_action.take().is_some_and(|action| {
+                action.forward(|| awake.is_current() && unsafe { opendrop_qt_outgoing_live() } == 1)
+            }) {
+                status("Checking the original receiver for its delivery receipt. No file will be sent.");
+            }
+        } else if clicked > 0 && receipt_action.is_none() && choices.send(clicked as usize).is_ok()
+        {
             status("Checking that the selected receiver is still nearby…");
         }
         match events.recv_timeout(UI_EVENT_POLL) {
@@ -293,12 +381,21 @@ pub(super) fn run() -> Result<(), &'static str> {
                 }
             }
             Ok(Event::Offering) => status("Waiting for the recipient to accept the exact file, transfer and verify it…"),
+            Ok(Event::ReceiptAvailable(action)) => {
+                if may_have_offered && receipt_action.is_none() && action.remaining_ms().is_some_and(|ms| {
+                    unsafe { opendrop_qt_outgoing_receipt(ms) == 1 }
+                }) {
+                    status("Delivery unknown. You can check the original receiver for its receipt once, without resending.");
+                    receipt_action = Some(action);
+                }
+            }
             Ok(Event::Done(result)) => break Some(result),
             Err(mpsc::RecvTimeoutError::Disconnected) => break Some(if may_have_offered { Outcome::Unknown } else { Outcome::Failed("Sharing stopped. Nothing was sent.") }),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
     sharing.revoke();
+    drop(receipt_action);
     drop(choices);
     let _ = job.join();
     if let Some(outcome) = settle_result(result, events.try_iter()) {
@@ -310,6 +407,49 @@ pub(super) fn run() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receipt_signal_is_explicit_local_and_not_reusable() {
+        for (expired, live, forwarded) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let (command, listener) = mpsc::sync_channel(1);
+            let now = Instant::now();
+            let until = if expired {
+                now
+            } else {
+                now + Duration::from_secs(1)
+            };
+            let action = ReceiptAction { until, command };
+            assert!(matches!(
+                listener.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert_eq!(action.forward(|| live), forwarded);
+            assert_eq!(
+                wait_for_receipt_action(&listener, || Some(Duration::from_secs(1))),
+                forwarded
+            );
+            assert!(matches!(
+                listener.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn receipt_wait_rechecks_owner_after_a_queued_click() {
+        let (command, listener) = mpsc::sync_channel(1);
+        command.try_send(()).unwrap();
+        let mut checks = 0;
+        assert!(!wait_for_receipt_action(&listener, || {
+            checks += 1;
+            (checks == 1).then_some(Duration::from_secs(1))
+        }));
+        assert_eq!(checks, 2);
+    }
+
     #[test]
     fn missing_or_interrupted_receipt_never_means_delivered_or_resend() {
         for e in [

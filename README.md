@@ -36,10 +36,12 @@ from an active local desktop session. Choose a regular local file (up to 64 MiB)
 a new one-time profile folder, and a compatible receiver on the same private
 Wi-Fi. The receiver must make itself visible. Compare the code on both devices;
 the receiver separately accepts the file and destination. This mode does not
-open or replace existing profiles, save a pairing, or offer receipt recovery.
+open or replace existing profiles or save a pairing.
 It stays bound to your original active desktop; a lock or detected sleep ends
-that attempt. If delivery is unknown, check with the recipient before sending
-again. This is not routerless or Android receiving support.
+that attempt. After uncertain delivery, it may offer one receipt-only check
+of the original receiver while the same window and Wi-Fi remain active.
+This check never resends the file. If it can't confirm a receipt, delivery
+remains unknown. This is not routerless or Android receiving support.
 
 For the normal Android sender, see [Android build instructions](apps/android/README.md).
 

@@ -2,7 +2,7 @@
 //! and logical FILE RECEIVER roles. One connection per owner gesture.
 //! No DNS, default-route fallback, wildcard binding or background retries.
 use libc::{self, c_void, sockaddr, sockaddr_in, socklen_t};
-use opendrop_android_sender::linux_one_time::AwakeEpoch;
+use opendrop_android_sender::linux_one_time::{AwakeEpoch, ReceiptConnectWindow};
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
@@ -143,7 +143,36 @@ pub(super) fn connect_selected(
     ifindex: u32,
     awake: &AwakeEpoch,
 ) -> io::Result<TcpStream> {
-    connect(route, running, false, Some((ifindex, awake)))
+    connect(
+        route,
+        running,
+        false,
+        Some(SelectedOwner {
+            ifindex,
+            awake,
+            receipt: None,
+        }),
+    )
+}
+
+pub(super) fn connect_receipt_selected(
+    route: &DirectWifiRoute,
+    running: &AtomicBool,
+    ifindex: u32,
+    awake: &AwakeEpoch,
+    receipt: &ReceiptConnectWindow<'_>,
+    fresh_until: Instant,
+) -> io::Result<TcpStream> {
+    connect(
+        route,
+        running,
+        false,
+        Some(SelectedOwner {
+            ifindex,
+            awake,
+            receipt: Some((receipt, fresh_until)),
+        }),
+    )
 }
 
 pub(super) fn bind_direct_index(fd: RawFd, ifindex: u32) -> io::Result<()> {
@@ -171,14 +200,37 @@ pub(super) fn bind_direct_index(fd: RawFd, ifindex: u32) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct SelectedOwner<'a> {
+    ifindex: u32,
+    awake: &'a AwakeEpoch,
+    receipt: Option<(&'a ReceiptConnectWindow<'a>, Instant)>,
+}
+
+impl SelectedOwner<'_> {
+    fn receipt_time_left(&self) -> io::Result<Option<Duration>> {
+        let Some((window, fresh_until)) = self.receipt else {
+            return Ok(None);
+        };
+        let budget = window.remaining()?;
+        let freshness = fresh_until
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        Ok(Some(budget.min(freshness)))
+    }
+}
+
 fn connect(
     route: &DirectWifiRoute,
     running: &AtomicBool,
     test_loopback: bool,
-    owner_route: Option<(u32, &AwakeEpoch)>,
+    owner_route: Option<SelectedOwner<'_>>,
 ) -> io::Result<TcpStream> {
     let live = || {
-        running.load(Ordering::Acquire) && owner_route.is_none_or(|(_, awake)| awake.is_current())
+        running.load(Ordering::Acquire)
+            && owner_route
+                .is_none_or(|owner| owner.awake.is_current() && owner.receipt_time_left().is_ok())
     };
     if !live() {
         return Err(io::Error::new(
@@ -208,8 +260,8 @@ fn connect(
         }
     }
     let mut fd = OwnedFd(raw);
-    if let Some((index, _)) = owner_route {
-        bind_direct_index(fd.0, index)?;
+    if let Some(owner) = owner_route {
+        bind_direct_index(fd.0, owner.ifindex)?;
     } else {
         let bind_device = unsafe {
             libc::setsockopt(
@@ -265,7 +317,12 @@ fn connect(
             events: libc::POLLOUT,
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        let wait = owner_route
+            .map(|owner| owner.receipt_time_left())
+            .transpose()?
+            .flatten()
+            .map_or(100, |value| value.as_millis().clamp(1, 100) as i32);
+        let ready = unsafe { libc::poll(&mut poll, 1, wait) };
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;

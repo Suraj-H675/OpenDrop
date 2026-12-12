@@ -259,6 +259,10 @@ extern "C" int opendrop_qt_outgoing_live() noexcept {
 extern "C" int opendrop_qt_outgoing_action() noexcept {
     try { return outgoingOwnerLive() ? outgoing->take() : 0; } catch (...) { return 0; }
 }
+extern "C" int opendrop_qt_outgoing_receipt(int remainingMs) noexcept {
+    try { return outgoingOwnerLive() && outgoing->offerReceipt(remainingMs) ? 1 : 0; }
+    catch (...) { foregroundStop.store(true); return 0; }
+}
 extern "C" int opendrop_qt_outgoing_path(int profile, char *out, size_t len) noexcept {
     try {
         if (!out || !outgoingOwnerLive()) return 0;

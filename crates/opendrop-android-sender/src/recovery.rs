@@ -79,6 +79,17 @@ impl PendingRecovery {
         })
     }
 
+    pub(crate) fn time_left_for(&self, identity: &LocalGuestIdentity) -> Result<Duration> {
+        let now = now_ms()?;
+        if now < self.issued_ms
+            || now >= self.expires_ms
+            || identity.public_key().fingerprint().to_hex() != self.offer.peer.as_str()
+        {
+            return Err(SendError::Protocol("recovery identity, clock or lifecycle"));
+        }
+        Ok(Duration::from_millis(self.expires_ms - now))
+    }
+
     pub fn transfer_id(&self) -> &TransferId {
         &self.offer.id
     }
@@ -178,13 +189,10 @@ pub fn recover_committed<T: Read + Write>(
     recovery: &PendingRecovery,
     active: Arc<AtomicBool>,
 ) -> Result<Receipt> {
-    if !active.load(Ordering::Acquire)
-        || now_ms()? < recovery.issued_ms
-        || now_ms()? >= recovery.expires_ms
-        || identity.public_key().fingerprint().to_hex() != recovery.offer.peer.as_str()
-    {
+    if !active.load(Ordering::Acquire) {
         return Err(SendError::Protocol("recovery identity, clock or lifecycle"));
     }
+    recovery.time_left_for(identity)?;
     let client = identity.new_hello(TlsSide::Client, TransferSide::Sender)?;
     let first = deadline(TICK_LIMIT)?;
     {

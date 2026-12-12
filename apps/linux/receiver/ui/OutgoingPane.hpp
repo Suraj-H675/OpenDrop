@@ -1,4 +1,5 @@
 #pragma once
+#include <QDeadlineTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QLabel>
@@ -43,6 +44,7 @@ private:
 // its host therefore disconnects its captures before Qt destroys the widgets.
 class OutgoingPane : public QObject {
 public:
+    static constexpr int ReceiptAction = -2;
     explicit OutgoingPane(QWidget *host, QVBoxLayout *layout) : host_(host) {
         start_ = new QPushButton(QStringLiteral("Choose a file as a new one-time guest…"), host);
         layout->addWidget(start_);
@@ -55,6 +57,17 @@ public:
         offer_->setEnabled(false);
         offer_->hide();
         layout->addWidget(offer_);
+        receipt_ = new QPushButton(QStringLiteral("Check delivery receipt"), host);
+        receipt_->setObjectName(QStringLiteral("outgoingReceiptOnly"));
+        receipt_->setAutoDefault(false);
+        receipt_->setDefault(false);
+        hideReceipt();
+        layout->addWidget(receipt_);
+        QObject::connect(receipt_, &QPushButton::clicked, this, [this] {
+            if (!receipt_->isEnabled() || cancelled || receiptDeadline_.hasExpired()) return;
+            hideReceipt();
+            action_ = ReceiptAction;
+        });
         cancel_ = new QPushButton(QStringLiteral("Cancel sharing"), host);
         cancel_->hide();
         layout->addWidget(cancel_);
@@ -83,9 +96,35 @@ public:
         QObject::connect(cancel_, &QPushButton::clicked, this, [this] { cancelled = true; });
     }
 
-    int take() { return std::exchange(action_, 0); }
+    int take() {
+        if (cancelled || receiptDeadline_.hasExpired()) {
+            hideReceipt();
+            if (action_ == ReceiptAction) action_ = 0;
+        }
+        return cancelled ? 0 : std::exchange(action_, 0);
+    }
     void choosing() { peers_->show(); offer_->show(); cancel_->show(); }
-    void finish() { peers_->hide(); offer_->hide(); cancel_->hide(); start_->hide(); }
+    bool offerReceipt(int remainingMs) {
+        if (!started || cancelled || finished_ || receiptOffered_ ||
+            remainingMs <= 0 || remainingMs > 60000) return false;
+        receiptOffered_ = true;
+        action_ = 0;
+        peers_->hide();
+        offer_->hide();
+        receiptDeadline_.setRemainingTime(remainingMs, Qt::PreciseTimer);
+        receipt_->setEnabled(true);
+        receipt_->show();
+        return true;
+    }
+    void finish() {
+        finished_ = true;
+        action_ = 0;
+        hideReceipt();
+        peers_->hide();
+        offer_->hide();
+        cancel_->hide();
+        start_->hide();
+    }
     void clearPeers() {
         recipient_.refreshing(selected());
         peers_->clear();
@@ -138,9 +177,13 @@ private:
         return picked.size() == 1 ? picked.first()->data(Qt::UserRole).toInt() : 0;
     }
     void updateVerify() { offer_->setEnabled(peers_->isEnabled() && recipient_.canVerify(selected())); }
+    void hideReceipt() { receipt_->setEnabled(false); receipt_->hide(); }
 
     QWidget *host_;
-    QPushButton *start_, *offer_, *cancel_;
+    QPushButton *start_, *offer_, *cancel_, *receipt_;
+    QDeadlineTimer receiptDeadline_{0, Qt::PreciseTimer};
+    bool receiptOffered_ = false;
+    bool finished_ = false;
     QListWidget *peers_;
     OutgoingChoice recipient_;
     int action_ = 0;

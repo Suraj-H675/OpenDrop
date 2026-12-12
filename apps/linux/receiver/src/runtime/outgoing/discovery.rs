@@ -3,9 +3,9 @@
 //! socket. Queued packets from the chooser cannot authorize a stale connect.
 use super::super::{
     nearby_lan::{detect_one_physical_link, LocalLink},
-    reverse_tcp::{bind_direct_index, connect_selected, DirectWifiRoute},
+    reverse_tcp::{bind_direct_index, connect_receipt_selected, connect_selected, DirectWifiRoute},
 };
-use opendrop_android_sender::linux_one_time::AwakeEpoch;
+use opendrop_android_sender::linux_one_time::{AwakeEpoch, ReceiptConnectWindow};
 use opendrop_core::nearby::{NearbyCandidate, TcpDirection, NEARBY_UDP_PORT};
 use std::{
     collections::BTreeMap,
@@ -208,12 +208,115 @@ fn packet(sock: &UdpSocket, link: &Link, count: &mut usize) -> io::Result<Option
     }
 }
 
+/// Non-cloneable witness, created only after the original explicit choice
+/// and real selected-peer connect. Does not contain a payload or a socket.
+pub(super) struct SelectedReceiptRoute {
+    link: Link,
+    peer: NearbyCandidate,
+}
+
+struct FreshReceiptRoute<'a> {
+    selected: &'a SelectedReceiptRoute,
+    connect_by: Instant,
+}
+
+impl FreshReceiptRoute<'_> {
+    /// Consume a verified route on at most one attempt. Revalidate both
+    /// before the connector and after it returns, before receipt I/O.
+    fn open_once<T>(
+        self,
+        current: impl Fn() -> io::Result<Link>,
+        check_live: impl Fn(Instant) -> io::Result<()>,
+        open: impl FnOnce(&DirectWifiRoute, u32, Instant) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let validate = || {
+            check_live(self.connect_by)?;
+            if current()? != self.selected.link {
+                return Err(refuse("Original Wi-Fi connection changed."));
+            }
+            check_live(self.connect_by)
+        };
+        validate()?;
+        let link = &self.selected.link;
+        let route = DirectWifiRoute {
+            interface: link.details.interface.clone(),
+            source: link.details.source,
+            peer: self.selected.peer.peer,
+        };
+        let transport = open(&route, link.index, self.connect_by)?;
+        validate()?;
+        Ok(transport)
+    }
+}
+
+impl SelectedReceiptRoute {
+    fn exact_repeat(&self, link: &Link, new: &NearbyCandidate) -> io::Result<bool> {
+        if link != &self.link {
+            return Err(refuse("Original Wi-Fi connection changed."));
+        }
+        reconfirm(&self.peer, new)
+    }
+
+    fn qualify(
+        &self,
+        link: &Link,
+        new: &NearbyCandidate,
+        received_at: Instant,
+    ) -> io::Result<Option<FreshReceiptRoute<'_>>> {
+        Ok(self.exact_repeat(link, new)?.then_some(FreshReceiptRoute {
+            selected: self,
+            connect_by: received_at + FRESH,
+        }))
+    }
+
+    pub(super) fn reconnect(
+        self,
+        active: &AtomicBool,
+        awake: &AwakeEpoch,
+        window: &ReceiptConnectWindow<'_>,
+    ) -> io::Result<TcpStream> {
+        let started = Instant::now();
+        let end = started + window.remaining()?.min(FRESH);
+        live(active, awake, end)?;
+        // Reobserve the original exact recipient, on the original source
+        // link. Do not reopen chooser, substitute a peer, or follow routes.
+        let socket = self.link.listener()?;
+        let mut count = 0;
+        let fresh = loop {
+            live(active, awake, end)?;
+            window.remaining()?;
+            let current = Link::current()?;
+            if self.link != current {
+                return Err(refuse("Original Wi-Fi connection changed."));
+            }
+            if let Some(peer) = packet(&socket, &self.link, &mut count)? {
+                let received_at = Instant::now();
+                live(active, awake, end)?;
+                if let Some(exact) = self.qualify(&current, &peer, received_at)? {
+                    break exact;
+                }
+            }
+        };
+        // Never keep a discovery socket during receipt I/O.
+        drop(socket);
+        fresh.open_once(
+            Link::current,
+            |by| {
+                live(active, awake, by)?;
+                window.remaining()?;
+                Ok(())
+            },
+            |route, index, by| connect_receipt_selected(route, active, index, awake, window, by),
+        )
+    }
+}
+
 pub(super) fn choose_and_connect(
     active: &AtomicBool,
     awake: &AwakeEpoch,
     choice: &Receiver<usize>,
     mut show: impl FnMut(Vec<(usize, String)>) -> io::Result<()>,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, SelectedReceiptRoute)> {
     let end = Instant::now() + WINDOW;
     live(active, awake, end)?;
     let link = Link::current()?;
@@ -264,7 +367,13 @@ pub(super) fn choose_and_connect(
     let conn = connect_selected(&route, active, link.index, awake)?;
     live(active, awake, end)?;
     link.check()?;
-    Ok(conn)
+    Ok((
+        conn,
+        SelectedReceiptRoute {
+            link,
+            peer: selected,
+        },
+    ))
 }
 
 fn live(active: &AtomicBool, awake: &AwakeEpoch, end: Instant) -> io::Result<()> {
@@ -306,6 +415,178 @@ mod tests {
             .observe(&beacon(n), Ipv4Addr::new(192, 168, 4, ip))
             .unwrap()
     }
+    #[test]
+    fn receipt_route_never_replaces_the_source_link_or_recipient() {
+        let link = link();
+        let selected = candidate(7, 4);
+        let route = SelectedReceiptRoute {
+            link: link.clone(),
+            peer: selected.clone(),
+        };
+        assert!(route.exact_repeat(&link, &selected).unwrap());
+        assert!(!route.exact_repeat(&link, &candidate(8, 5)).unwrap());
+        assert!(route.exact_repeat(&link, &candidate(8, 4)).is_err());
+        assert!(route.exact_repeat(&link, &candidate(7, 5)).is_err());
+        let mut alias = link.clone();
+        alias.index += 1;
+        assert!(route.exact_repeat(&alias, &selected).is_err());
+        alias = link.clone();
+        alias.details.source = "192.168.4.3".parse().unwrap();
+        assert!(route.exact_repeat(&alias, &selected).is_err());
+    }
+
+    #[test]
+    fn receipt_click_to_transport_is_bound_to_the_original_owner_route_and_deadlines() {
+        use super::super::{wait_for_receipt_action, ReceiptAction};
+        use std::cell::{Cell, RefCell};
+        use std::sync::mpsc;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            NoClick,
+            ExpiredClick,
+            OwnerGoneAtClick,
+            OwnerGoneAfterClick,
+            OtherRecipient,
+            ChangedSession,
+            ChangedLinkBeforeObservation,
+            ChangedLinkBeforeOpen,
+            ExpiredAnnouncementBeforeOpen,
+            OwnerGoneAfterOpen,
+            LinkChangedAfterOpen,
+            ExpiredAnnouncementAfterOpen,
+            ExpiredReceiptAfterOpen,
+            FailedOpen,
+            Exact,
+        }
+
+        #[derive(Debug)]
+        struct DisposableTransport<'a>(&'a Cell<bool>);
+        impl Drop for DisposableTransport<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        for (case, expected_calls) in [
+            (Case::NoClick, 0),
+            (Case::ExpiredClick, 0),
+            (Case::OwnerGoneAtClick, 0),
+            (Case::OwnerGoneAfterClick, 0),
+            (Case::OtherRecipient, 0),
+            (Case::ChangedSession, 0),
+            (Case::ChangedLinkBeforeObservation, 0),
+            (Case::ChangedLinkBeforeOpen, 0),
+            (Case::ExpiredAnnouncementBeforeOpen, 0),
+            (Case::OwnerGoneAfterOpen, 1),
+            (Case::LinkChangedAfterOpen, 1),
+            (Case::ExpiredAnnouncementAfterOpen, 1),
+            (Case::ExpiredReceiptAfterOpen, 1),
+            (Case::FailedOpen, 1),
+            (Case::Exact, 1),
+        ] {
+            let offered_at = Instant::now();
+            let original = SelectedReceiptRoute {
+                link: link(),
+                peer: candidate(7, 4),
+            };
+            let now = Cell::new(offered_at);
+            let receipt_until = Cell::new(offered_at + Duration::from_secs(30));
+            let active = Cell::new(true);
+            let calls = Cell::new(0);
+            let dropped = Cell::new(false);
+            let observed_link = RefCell::new(original.link.clone());
+            let available = || {
+                active
+                    .get()
+                    .then(|| receipt_until.get().checked_duration_since(now.get()))
+                    .flatten()
+            };
+            let (command, listener) = mpsc::sync_channel(1);
+            let visible = ReceiptAction {
+                until: if case == Case::ExpiredClick {
+                    offered_at
+                } else {
+                    receipt_until.get()
+                },
+                command,
+            };
+            let admitted = if case == Case::NoClick {
+                drop(visible);
+                false
+            } else {
+                visible.forward(|| case != Case::OwnerGoneAtClick)
+            };
+            if case == Case::OwnerGoneAfterClick {
+                active.set(false);
+            }
+            let result = (|| {
+                if !wait_for_receipt_action(&listener, available) {
+                    return Err(refuse("No original live receipt command."));
+                }
+                assert!(admitted);
+                assert!(!wait_for_receipt_action(&listener, available)); // no second command
+                if case == Case::ChangedLinkBeforeObservation {
+                    observed_link.borrow_mut().index += 1;
+                }
+                let beacon = match case {
+                    Case::OtherRecipient => candidate(8, 5),
+                    Case::ChangedSession => candidate(7, 5),
+                    _ => original.peer.clone(),
+                };
+                let fresh = original
+                    .qualify(&observed_link.borrow(), &beacon, now.get())?
+                    .ok_or_else(|| refuse("Unrelated receipt announcement."))?;
+                if case == Case::ChangedLinkBeforeOpen {
+                    observed_link.borrow_mut().details.prefix -= 1;
+                }
+                if case == Case::ExpiredAnnouncementBeforeOpen {
+                    now.set(offered_at + FRESH);
+                }
+                fresh.open_once(
+                    || Ok(observed_link.borrow().clone()),
+                    |by| {
+                        if now.get() >= by || !available().is_some_and(|left| !left.is_zero()) {
+                            Err(io::ErrorKind::TimedOut.into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |route, index, by| {
+                        calls.set(calls.get() + 1);
+                        assert_eq!(index, original.link.index);
+                        assert_eq!(route.interface, original.link.details.interface);
+                        assert_eq!(route.source, original.link.details.source);
+                        assert_eq!(route.peer, original.peer.peer);
+                        assert_eq!(by, offered_at + FRESH);
+                        match case {
+                            Case::OwnerGoneAfterOpen => active.set(false),
+                            Case::LinkChangedAfterOpen => observed_link.borrow_mut().index += 1,
+                            Case::ExpiredAnnouncementAfterOpen => now.set(by),
+                            Case::ExpiredReceiptAfterOpen => receipt_until.set(now.get()),
+                            Case::FailedOpen => return Err(io::ErrorKind::ConnectionRefused.into()),
+                            _ => {}
+                        }
+                        // No socket, transfer, receipt, device, or user approval.
+                        // The fake result is observable only if the post-check passes.
+                        Ok(DisposableTransport(&dropped))
+                    },
+                )
+            })();
+            assert_eq!(calls.get(), expected_calls, "{case:?}");
+            assert_eq!(result.is_ok(), case == Case::Exact, "{case:?}");
+            if matches!(
+                case,
+                Case::OwnerGoneAfterOpen
+                    | Case::LinkChangedAfterOpen
+                    | Case::ExpiredAnnouncementAfterOpen
+                    | Case::ExpiredReceiptAfterOpen
+            ) {
+                assert!(dropped.get(), "{case:?} cannot reach receipt I/O");
+            }
+        }
+    }
+
     #[test]
     fn only_direct_receiver_unicast_peers_have_rows() {
         let l = link();

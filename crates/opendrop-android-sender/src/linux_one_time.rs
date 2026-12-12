@@ -246,11 +246,40 @@ struct LiveRecord {
     scope: PendingRecovery,
 }
 
+impl LiveRecord {
+    fn protocol_deadline(&self) -> Result<Instant> {
+        let started = Instant::now();
+        let remaining = self
+            .scope
+            .time_left_for(&self.identity)
+            .map_err(|_| SendError::UncertainCompletion)?;
+        started
+            .checked_add(remaining)
+            .ok_or(SendError::UncertainCompletion)
+    }
+}
+
 /// Single-use receipt query capability. Not a signer/export surface and not
 /// valid across restart. Expiry or original-owner shutdown drops idle secrets.
 pub struct ReceiptOnly {
     until: Instant,
     owner: Arc<OwnerState>,
+}
+
+/// Read-only connection budget borrowed from exactly one pending receipt.
+/// This doesn't select a peer, authorize an action, or carry file bytes.
+pub struct ReceiptConnectWindow<'a> {
+    query: &'a ReceiptOnly,
+}
+
+impl ReceiptConnectWindow<'_> {
+    /// A foreground adapter must recheck this before opening a socket and
+    /// during discovery/connect, and stop without sending on any error.
+    pub fn remaining(&self) -> io::Result<Duration> {
+        self.query
+            .connect_time_left()
+            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
 }
 
 impl ReceiptOnly {
@@ -281,15 +310,59 @@ impl ReceiptOnly {
         Ok(pending)
     }
 
-    /// Supply a new explicitly selected LAN stream. This can only query the
-    /// original peer and offer, never replay or send file bytes. No replacement
-    /// foreground handle can extend or re-enable this capability.
-    pub fn query_once(self, transport: TcpStream) -> Result<Receipt> {
-        self.check_valid()?;
-        // A blocking caller-provided transport could hold the volatile
-        // identity indefinitely. The public query accepts only a bounded socket.
-        bound_socket(&transport).map_err(|_| SendError::UncertainCompletion)?;
+    /// Invoke only after the original foreground owner expressly selects
+    /// receipt recovery for this attempt. The adapter provides one bounded
+    /// connector on the original eligible LAN, not a preconnected stream.
+    /// Failure consumes the capability. No source exists to retry an upload.
+    pub fn query_once(
+        self,
+        connect: impl FnOnce(&ReceiptConnectWindow<'_>) -> io::Result<TcpStream>,
+    ) -> Result<Receipt> {
+        self.query_via(|window| {
+            let transport = connect(window)?;
+            bound_socket(&transport)?;
+            Ok(transport)
+        })
+    }
+
+    fn query_via<T: Read + Write>(
+        self,
+        connect: impl FnOnce(&ReceiptConnectWindow<'_>) -> io::Result<T>,
+    ) -> Result<Receipt> {
+        let transport = self.connect_while_valid(connect)?;
         self.query_over(transport)
+    }
+
+    fn connect_while_valid<T>(
+        &self,
+        connect: impl FnOnce(&ReceiptConnectWindow<'_>) -> io::Result<T>,
+    ) -> Result<T> {
+        let window = ReceiptConnectWindow { query: self };
+        self.connect_time_left()?;
+        let transport = connect(&window).map_err(|_| SendError::UncertainCompletion)?;
+        self.connect_time_left()?;
+        Ok(transport)
+    }
+
+    /// Presentation-only availability; never authorizes starting a query.
+    pub fn remaining(&self) -> Result<Duration> {
+        self.connect_time_left()
+    }
+
+    fn connect_time_left(&self) -> Result<Duration> {
+        self.check_valid()?;
+        let slot = self
+            .owner
+            .idle_receipt
+            .lock()
+            .map_err(|_| SendError::UncertainCompletion)?;
+        let pending = slot.as_ref().ok_or(SendError::UncertainCompletion)?;
+        let until = pending.protocol_deadline()?.min(self.until);
+        self.check_valid()?;
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(SendError::UncertainCompletion)
     }
 
     fn check_valid(&self) -> Result<()> {
@@ -305,7 +378,8 @@ impl ReceiptOnly {
             .owner
             .take_receipt()
             .ok_or(SendError::UncertainCompletion)?;
-        let capped = OwnerIo::new(transport, &self.owner, Some(self.until));
+        let until = live.protocol_deadline()?.min(self.until);
+        let capped = OwnerIo::new(transport, &self.owner, Some(until));
         let receipt = recover_committed(
             capped,
             &live.identity,
@@ -314,6 +388,12 @@ impl ReceiptOnly {
         )
         .map_err(|_| SendError::UncertainCompletion)?;
         self.check_valid()?;
+        if Instant::now() >= until {
+            return Err(SendError::UncertainCompletion);
+        }
+        live.scope
+            .time_left_for(&live.identity)
+            .map_err(|_| SendError::UncertainCompletion)?;
         Ok(receipt)
     }
 }
@@ -543,6 +623,245 @@ mod tests {
             io::ErrorKind::ConnectionAborted
         );
         assert!(b.owner.is_alive());
+    }
+
+    #[test]
+    fn closed_owner_and_expired_window_never_call_the_new_connector() {
+        for expired in [false, true] {
+            let (guest, owner) = fresh_guest();
+            let state = guest.owner.clone();
+            let scope = record(&guest.identity);
+            let mut query = ReceiptOnly::retain(guest.owner, guest.identity, scope).unwrap();
+            let mut original = Some(owner);
+            if expired {
+                query.until = Instant::now();
+            } else {
+                drop(original.take());
+            }
+            let outcome = query.query_once(|_| panic!("out of scope opened transport"));
+            assert!(matches!(outcome, Err(SendError::UncertainCompletion)));
+            assert!(state.idle_receipt.lock().unwrap().is_none());
+            drop(original);
+        }
+    }
+
+    #[test]
+    fn a_different_sender_record_cannot_trigger_the_connector() {
+        let (original, _original_owner) = fresh_guest();
+        let (guest, _owner) = fresh_guest();
+        let state = guest.owner.clone();
+        let query =
+            ReceiptOnly::retain(guest.owner, guest.identity, record(&original.identity)).unwrap();
+        assert!(matches!(
+            query.query_once(|_| panic!("unrelated record opened transport")),
+            Err(SendError::UncertainCompletion)
+        ));
+        assert!(state.idle_receipt.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn one_explicit_connect_error_consumes_the_scope_without_retry() {
+        let (guest, _owner) = fresh_guest();
+        let state = guest.owner.clone();
+        let scope = record(&guest.identity);
+        let query = ReceiptOnly::retain(guest.owner, guest.identity, scope).unwrap();
+        // The original transfer socket being gone is the expected lost-ACK
+        // situation. The original foreground owner is nevertheless still live.
+        state.original_transport.store(false, Ordering::Release);
+        let mut call_count = 0;
+        let outcome = query.query_once(|window| {
+            call_count += 1;
+            let remaining = window.remaining().unwrap();
+            assert!(!remaining.is_zero() && remaining <= RECEIPT_WINDOW);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(call_count, 1);
+        assert!(matches!(outcome, Err(SendError::UncertainCompletion)));
+        assert!(state.is_alive());
+        assert!(state.idle_receipt.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ownership_lost_during_connect_drops_transport_without_receipt_io() {
+        struct TraceDrop<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for TraceDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let (guest, owner) = fresh_guest();
+        let state = guest.owner.clone();
+        let scope = record(&guest.identity);
+        let query = ReceiptOnly::retain(guest.owner, guest.identity, scope).unwrap();
+        let was_dropped = std::cell::Cell::new(false);
+        let result = query.connect_while_valid(|window| {
+            assert!(window.remaining().is_ok());
+            drop(owner);
+            assert!(window.remaining().is_err());
+            Ok(TraceDrop(&was_dropped))
+        });
+        assert!(matches!(result, Err(SendError::UncertainCompletion)));
+        assert!(was_dropped.get());
+        assert!(state.idle_receipt.lock().unwrap().is_none());
+    }
+
+    /// Two local memory channels, no sockets, network, storage or grant.
+    struct ReceiptWireFixture {
+        incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+        outgoing: std::sync::mpsc::Sender<Vec<u8>>,
+        buffer: io::Cursor<Vec<u8>>,
+    }
+
+    impl ReceiptWireFixture {
+        fn pair() -> (Self, Self) {
+            let (to_a, a) = std::sync::mpsc::channel();
+            let (to_b, b) = std::sync::mpsc::channel();
+            (
+                Self {
+                    incoming: a,
+                    outgoing: to_b,
+                    buffer: io::Cursor::default(),
+                },
+                Self {
+                    incoming: b,
+                    outgoing: to_a,
+                    buffer: io::Cursor::default(),
+                },
+            )
+        }
+    }
+
+    impl Read for ReceiptWireFixture {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            if self.buffer.position() as usize == self.buffer.get_ref().len() {
+                match self.incoming.recv_timeout(Duration::from_secs(2)) {
+                    Ok(bytes) => self.buffer = io::Cursor::new(bytes),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+                    Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+                }
+            }
+            self.buffer.read(out)
+        }
+    }
+
+    impl Write for ReceiptWireFixture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !bytes.is_empty() {
+                self.outgoing
+                    .send(bytes.to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lost_data_transport_can_only_query_exact_receipt_over_memory() {
+        use opendrop_core::guest::{GuestHello, GuestTranscript, TlsSide, TransferSide, HELLO_LEN};
+        use opendrop_core::wire::{Control, Frame};
+        use rustls::{ServerConnection, StreamOwned};
+        for exact_reply in [true, false] {
+            let (guest, _owner) = fresh_guest();
+            let (receiver, _receiver_owner) = fresh_guest();
+            let state = guest.owner.clone();
+            let digest =
+                Sha256Digest::parse(&crate::sender::hex_sha(&Sha256::digest(b"one file"))).unwrap();
+            let offer = prepare_offer(&guest.identity, "one.txt", 8, digest)
+                .unwrap()
+                .file_offer()
+                .clone();
+            let scope = PendingRecovery::new(
+                offer.clone(),
+                guest.identity.public_key().fingerprint(),
+                receiver.identity.public_key().clone(),
+                receiver.identity.device_id().clone(),
+                WireRecoveryCredential::from_authenticated_bytes([7; 32]).unwrap(),
+            )
+            .unwrap();
+            let query = ReceiptOnly::retain(guest.owner, guest.identity, scope).unwrap();
+            // Only the original, finished data transport is dead. Keep its
+            // original foreground guard and volatile exact receipt capability.
+            state.original_transport.store(false, Ordering::Release);
+            let (client, mut peer) = ReceiptWireFixture::pair();
+            let expected = offer.clone();
+            let receiver = receiver.identity;
+            let witness = thread::spawn(move || {
+                let mut intro = [0; 4];
+                peer.read_exact(&mut intro).unwrap();
+                assert_eq!(&intro, b"ODGR"); // no new transfer introduction
+                let mut id = [0; 32];
+                peer.read_exact(&mut id).unwrap();
+                assert_eq!(id.as_slice(), expected.id.as_str().as_bytes());
+                let mut h = [0; HELLO_LEN];
+                peer.read_exact(&mut h).unwrap();
+                let hello = GuestHello::parse(&h).unwrap();
+                let reply = receiver
+                    .new_hello(TlsSide::Server, TransferSide::Receiver)
+                    .unwrap();
+                peer.write_all(&reply.encoded()).unwrap();
+                let transcript = GuestTranscript::new(hello, reply).unwrap();
+                let mut server = ServerConnection::new(
+                    opendrop_core::guest_tls::server_config(&receiver, &transcript).unwrap(),
+                )
+                .unwrap();
+                // This only supplies a synthetic response for a sender-side
+                // wire test; it is not the Android/Linux receiver authority.
+                for _ in 0..12 {
+                    if !server.is_handshaking() {
+                        break;
+                    }
+                    server.complete_io(&mut peer).unwrap();
+                }
+                assert!(!server.is_handshaking());
+                let mut tls = StreamOwned::new(server, peer);
+                match Frame::read_from(&mut tls).unwrap() {
+                    Frame::Control(Control::GuestReceiptQuery(observed, token)) => {
+                        assert_eq!(observed, expected);
+                        assert_eq!(token.as_bytes(), &[7; 32]);
+                    }
+                    _ => panic!("receipt route used a different frame"),
+                }
+                Frame::Control(Control::Complete(Receipt {
+                    transfer_id: expected.id,
+                    peer: expected.peer,
+                    manifest: expected.manifest,
+                    bytes: if exact_reply {
+                        expected.bytes
+                    } else {
+                        expected.bytes + 1
+                    },
+                    sha256: expected.sha256,
+                }))
+                .write_to(&mut tls)
+                .unwrap();
+                tls.flush().unwrap();
+                // Drain after the client returns: no second frame and no file bytes.
+                assert!(matches!(tls.read(&mut [0; 1]), Ok(0) | Err(_)));
+                assert!(matches!(
+                    tls.sock.incoming.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                ));
+            });
+            let result = query.query_via(|window| {
+                assert!(window.remaining().is_ok());
+                Ok(client)
+            });
+            witness.join().unwrap();
+            if exact_reply {
+                let receipt = result.unwrap();
+                assert_eq!(receipt.transfer_id, offer.id);
+                assert_eq!(receipt.sha256, offer.sha256);
+            } else {
+                assert!(matches!(result, Err(SendError::UncertainCompletion)));
+            }
+            assert!(state.idle_receipt.lock().unwrap().is_none());
+        }
     }
 
     struct StopOnWrite(Option<ForegroundGuestOwner>);
