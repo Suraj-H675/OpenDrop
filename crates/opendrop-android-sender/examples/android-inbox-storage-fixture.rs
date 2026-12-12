@@ -63,12 +63,30 @@ mod android_fixture {
         Ok((bytes, meta.dev(), meta.ino()))
     }
 
-    fn run(root: &Path) -> std::io::Result<jint> {
-        let root: File = open(root, OPEN_DIRECTORY, Mode::empty())?.into();
-        let info = root.metadata()?;
+    fn move_staged(stage: &File, objects: &File, from: &str, to: &str) -> std::io::Result<()> {
+        renameat_with(stage, from, objects, to, RenameFlags::NOREPLACE)?;
+        fsync(objects)?;
+        fsync(stage)?;
+        Ok(())
+    }
+
+    fn private_dir(path: &Path) -> std::io::Result<File> {
+        let owned: File = open(path, OPEN_DIRECTORY, Mode::empty())?.into();
+        check_private_dir(&owned)?;
+        Ok(owned)
+    }
+
+    fn check_private_dir(owned: &File) -> std::io::Result<()> {
+        let info = owned.metadata()?;
         if info.uid() != rustix::process::geteuid().as_raw() || info.mode() & 0o7777 != 0o700 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
+        Ok(())
+    }
+
+    fn run(root: &Path) -> std::io::Result<jint> {
+        let root = private_dir(root)?;
+        let info = root.metadata()?;
         mkdirat(&root, "staging", OWNER_DIRECTORY)?;
         mkdirat(&root, "objects", OWNER_DIRECTORY)?;
         let stage: File = openat(&root, "staging", OPEN_DIRECTORY, Mode::empty())?.into();
@@ -99,9 +117,7 @@ mod android_fixture {
             _ => return Ok(IO_FIXTURE),
         }
 
-        renameat_with(&stage, "data", &objects, "received", RenameFlags::NOREPLACE)?;
-        fsync(&objects)?;
-        fsync(&stage)?;
+        move_staged(&stage, &objects, "data", "received")?;
         let source_is_absent =
             read(&stage, "data").is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         if !source_is_absent
@@ -111,6 +127,45 @@ mod android_fixture {
             return Ok(DISAGREED);
         }
         Ok(SUPPORTED)
+    }
+
+    // Only the two hard-coded synthetic fixture moves. The normal receive
+    // directory is not an admissible root of this test entry point.
+    fn move_restart_fixture(root: &Path) -> std::io::Result<()> {
+        if !root.is_absolute()
+            || root.file_name().and_then(|name| name.to_str())
+                != Some("opendrop-ci-journal-restart-v1")
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let root = private_dir(root)?;
+        let inbox: File =
+            openat(&root, "opendrop-received-v1", OPEN_DIRECTORY, Mode::empty())?.into();
+        let stage: File = openat(&inbox, "staging", OPEN_DIRECTORY, Mode::empty())?.into();
+        let objects: File = openat(&inbox, "objects", OPEN_DIRECTORY, Mode::empty())?.into();
+        for dir in [&inbox, &stage, &objects] {
+            check_private_dir(dir)?;
+        }
+        for name in [
+            "22222222222222222222222222222222",
+            "33333333333333333333333333333333",
+        ] {
+            move_staged(&stage, &objects, name, name)?;
+        }
+        Ok(())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_opendrop_app_PrivateInboxRestartTest_moveAndSync(
+        mut env: JNIEnv<'_>,
+        _: JClass<'_>,
+        root: JString<'_>,
+    ) -> jint {
+        let Ok(java) = env.get_string(&root) else {
+            return IO_FIXTURE;
+        };
+        let path: String = java.into();
+        move_restart_fixture(Path::new(&path)).map_or(IO_FIXTURE, |()| SUPPORTED)
     }
 
     #[no_mangle]

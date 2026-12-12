@@ -33,6 +33,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         val output = Bundle()
         try {
             var moveSupport: String? = null
+            var restartWitness: String? = null
             when (phase) {
                 "private-inbox-move" -> {
                     checkpoint = "private-no-replace-storage"
@@ -50,11 +51,17 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                 }
                 "received-files-provider" -> {
                     ReceivedFilesProviderChecks.prepare(targetContext) { checkpoint = it }
+                    checkpoint = "file-journal-fixture-before-process-stop"
+                    PrivateInboxRestartTest.prepare(targetContext)
+                    restartWitness = "PREPARED"
                 }
                 "received-files-restart" -> {
                     ReceivedFilesProviderChecks.checkVisibleAndReadOnly(targetContext) {
                         checkpoint = "after-restart-" + it
                     }
+                    checkpoint = "file-journal-fixture-after-process-stop"
+                    PrivateInboxRestartTest.restart(targetContext)
+                    restartWitness = "SETTLED"
                 }
                 "prepare" -> prepare()
                 "restart" -> verifyRestart()
@@ -66,6 +73,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                 append("S1E_ANDROID_ART_PASS:")
                 append(phase)
                 moveSupport?.let { append("\nS1E_ANDROID_PRIVATE_INBOX_MOVE:").append(it) }
+                restartWitness?.let { append("\nS1E_ANDROID_FILE_JOURNAL_RESTART:").append(it) }
             })
             finish(Activity.RESULT_OK, output)
         } catch (problem: Throwable) {
