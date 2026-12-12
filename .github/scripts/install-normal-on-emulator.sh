@@ -35,14 +35,16 @@ verify_installed_apk "$pkg" "$local_hash"
 "${device[@]}" install -R -t "$testapk"
 verify_installed_apk "$pkg.test" "$INSPECTED_TEST_APK_SHA256"
 run_storage_phase() {
-  local phase="$1" result
+  local phase="$1" result capability
   result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase "$phase" \
     org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"
   printf '%s\n' "$result"
   grep -Eq "^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:${phase}[[:space:]]*$" <<< "$result" || { echo "Storage provider check did not pass: $phase" >&2; return 1; }
   ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result" || return 1
   if [[ "$phase" == private-inbox-move ]]; then
-    grep -Eq '^INSTRUMENTATION_RESULT: move_support=(SUPPORTED|UNAVAILABLE)$' <<< "$result"
+    capability="$(grep -E '^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_PRIVATE_INBOX_MOVE:(SUPPORTED|UNAVAILABLE)[[:space:]]*$' <<< "$result")" ||
+      { echo 'Missing Android private move capability verdict' >&2; return 1; }
+    [[ "$capability" != *$'\n'* ]] || { echo 'Ambiguous Android private move capability verdict' >&2; return 1; }
   fi
 }
 # Stop only this fresh verified package on the disposable hosted emulator.

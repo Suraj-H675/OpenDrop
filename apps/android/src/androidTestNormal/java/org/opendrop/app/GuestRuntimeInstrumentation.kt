@@ -32,10 +32,11 @@ class GuestRuntimeInstrumentation : Instrumentation() {
     override fun onStart() {
         val output = Bundle()
         try {
+            var moveSupport: String? = null
             when (phase) {
                 "private-inbox-move" -> {
                     checkpoint = "private-no-replace-storage"
-                    output.putString("move_support", PrivateInboxMoveTest.verify(targetContext))
+                    moveSupport = PrivateInboxMoveTest.verify(targetContext)
                 }
                 "downloads-provider" -> {
                     checkpoint = "downloads-provider"
@@ -59,7 +60,13 @@ class GuestRuntimeInstrumentation : Instrumentation() {
                 "restart" -> verifyRestart()
                 else -> error("unknown instrumentation phase")
             }
-            output.putString("stream", "S1E_ANDROID_ART_PASS:" + phase)
+            // am instrument's normal output only renders stream, not extra
+            // result keys. A generic pass cannot stand in for this verdict.
+            output.putString("stream", buildString {
+                append("S1E_ANDROID_ART_PASS:")
+                append(phase)
+                moveSupport?.let { append("\nS1E_ANDROID_PRIVATE_INBOX_MOVE:").append(it) }
+            })
             finish(Activity.RESULT_OK, output)
         } catch (problem: Throwable) {
             // No private keys, tokens, URIs or recovered bytes in output.
