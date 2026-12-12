@@ -33,6 +33,10 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         val output = Bundle()
         try {
             when (phase) {
+                "private-inbox-move" -> {
+                    checkpoint = "private-no-replace-storage"
+                    output.putString("move_support", PrivateInboxMoveTest.verify(targetContext))
+                }
                 "downloads-provider" -> {
                     checkpoint = "downloads-provider"
                     verifyDownloadsProvider(targetContext)

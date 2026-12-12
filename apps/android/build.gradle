@@ -45,6 +45,9 @@ android {
             // by isolated Android CI, never checked in as a test library.
             jniLibs.srcDirs = ['build/generated/opendrop-jni']
         }
+        androidTestNormal {
+            jniLibs.srcDirs = ['build/generated/opendrop-storage-test-jni']
+        }
     }
 }
 

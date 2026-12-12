@@ -40,7 +40,10 @@ run_storage_phase() {
     org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"
   printf '%s\n' "$result"
   grep -Eq "^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:${phase}[[:space:]]*$" <<< "$result" || { echo "Storage provider check did not pass: $phase" >&2; return 1; }
-  ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result"
+  ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: shortMsg=|INSTRUMENTATION_CODE: (0|[1-9][0-9]*)' <<< "$result" || return 1
+  if [[ "$phase" == private-inbox-move ]]; then
+    grep -Eq '^INSTRUMENTATION_RESULT: move_support=(SUPPORTED|UNAVAILABLE)$' <<< "$result"
+  fi
 }
 # Stop only this fresh verified package on the disposable hosted emulator.
 # Fail closed if its exact process is present before the restart witness.
@@ -57,6 +60,7 @@ run_storage_phase downloads-restart
 run_storage_phase received-files-provider
 stop_fixture_process
 run_storage_phase received-files-restart
+run_storage_phase private-inbox-move
 "${device[@]}" uninstall "$pkg.test"
 "${device[@]}" uninstall "$pkg"
 after="$(packages)"

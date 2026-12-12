@@ -33,3 +33,8 @@ tempfile = "=3.27.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
+
+# Separate Android instrumentation library. Never packaged in the normal APK.
+[[example]]
+name = "android-inbox-storage-fixture"
+crate-type = ["cdylib"]

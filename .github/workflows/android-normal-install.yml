@@ -46,6 +46,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android,x86_64-linux-android
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash apps/android/build-normal-jni.sh
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash apps/android/build-storage-fixture-jni.sh
           gradle --no-daemon -p apps/android assembleNormalDebug assembleNormalDebugAndroidTest testNormalDebugUnitTest lintNormalDebug
       - name: Inspect the effective package, capabilities, native code and debug signature
         shell: bash
@@ -57,6 +58,17 @@ jobs:
           testapk=apps/android/build/outputs/apk/androidTest/normal/debug/OpenDropAndroid-normal-debug-androidTest.apk
           analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
           test "$("$analyzer" manifest application-id "$testapk")" = org.opendrop.app.test
+          python3 - "$apk" "$testapk" <<'PY'
+          import sys
+          import zipfile
+
+          lib = "libandroid_inbox_storage_fixture.so"
+          for apk, expected in [(sys.argv[1], []), (sys.argv[2], [f"lib/x86_64/{lib}"])]:
+              with zipfile.ZipFile(apk) as artifact:
+                  actual = [name for name in artifact.namelist() if name.rsplit("/", 1)[-1] == lib]
+                  if actual != expected:
+                      raise SystemExit("Android private-storage fixture packaging mismatch")
+          PY
           signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$signer" verify "$apk"
           "$signer" verify "$testapk"
