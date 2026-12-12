@@ -63,15 +63,24 @@ impl AndroidInboxCatalog {
         &self,
         last: Option<&TransferId>,
     ) -> Result<Vec<CommittedAndroidObject>, Error> {
-        let mut scan = self.db.prepare("SELECT t.id,t.peer,t.manifest,t.name,t.bytes,t.sha,t.destination_ref FROM transfers t
-            WHERE t.phase = 'committed' AND t.destination_ref GLOB 'android-inbox-v1/*' AND t.id > ?1
-            AND NOT EXISTS(SELECT 1 FROM transfers o WHERE o.id <> t.id AND o.phase = 'committed'
-                AND substr(o.destination_ref,1, length('android-inbox-v1/')+32)
-                    = substr(t.destination_ref,1, length('android-inbox-v1/')+32))
-            ORDER BY t.id LIMIT ?2")?;
+        // Resolve ambiguous object IDs once per page, across the entire
+        // journal. Filtering by the cursor inside this set could expose the
+        // later half of a duplicate pair.
+        let mut scan = self.db.prepare(
+            "SELECT id,peer,manifest,name,bytes,sha,destination_ref FROM transfers
+             WHERE phase = 'committed' AND destination_ref GLOB (?3 || '*') AND id > ?1
+               AND substr(destination_ref, 1, length(?3) + 32) NOT IN (
+                   SELECT substr(destination_ref, 1, length(?3) + 32) AS object_key FROM transfers
+                   WHERE id IS NOT NULL AND phase = 'committed'
+                     AND destination_ref GLOB (?3 || '*')
+                   GROUP BY object_key HAVING count(*) > 1
+               )
+             ORDER BY id LIMIT ?2",
+        )?;
         let mut rows = scan.query(params![
             last.map(TransferId::as_str).unwrap_or(""),
-            PAGE_LIMIT
+            PAGE_LIMIT,
+            PREFIX
         ])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -169,6 +178,74 @@ mod tests {
             Err(Error::Unauthorized)
         ));
         assert!(catalog.page_after(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_checks_reused_ids_on_both_sides_of_the_page_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        let peer = "b".repeat(64);
+        let add = |id: u32, object: u32, phase: &str| {
+            journal
+                .db
+                .execute(
+                    "INSERT INTO transfers VALUES (?1,?2,?2,'same-name',0,?2,?3,?4)",
+                    params![
+                        format!("{id:032x}"),
+                        peer,
+                        phase,
+                        format!("{PREFIX}{object:032x}:5:{id}")
+                    ],
+                )
+                .unwrap();
+        };
+
+        // Only the opaque object ID determines ambiguity, not the displayed
+        // name, transfer ID or inode. Neither repeated row may be listed.
+        for i in 1..=PAGE_LIMIT + 2 {
+            add(i, i, "committed");
+        }
+        add(PAGE_LIMIT + 3, 1, "committed");
+        add(PAGE_LIMIT + 4, 2, "intent");
+        let catalog = AndroidInboxCatalog::open_app_journal(&path).unwrap();
+        let first = catalog.page_after(None).unwrap();
+        assert_eq!(first.len(), PAGE_LIMIT as usize);
+        assert_eq!(first[0].object_id, format!("{:032x}", 2));
+        let rest = catalog
+            .page_after(Some(&first.last().unwrap().offer.id))
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].object_id, format!("{:032x}", PAGE_LIMIT + 2));
+        assert!(catalog
+            .page_after(Some(&rest[0].offer.id))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn catalog_skips_null_transfer_ids_even_when_counting_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        let peer = "b".repeat(64);
+        let id = "1".repeat(32);
+        let reference = format!("{PREFIX}{id}:5:6");
+        for transfer in [Some(&id), None] {
+            journal
+                .db
+                .execute(
+                    "INSERT INTO transfers VALUES (?1,?2,?2,'example',0,?2,'committed',?3)",
+                    params![transfer, peer, reference],
+                )
+                .unwrap();
+        }
+        let catalog = AndroidInboxCatalog::open_app_journal(&path).unwrap();
+        let page = catalog.page_after(None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].offer.id.as_str(), id);
+        // A malformed journal can never authorize a descriptor handoff.
+        assert!(catalog.find_committed(&id).is_err());
     }
 
     #[test]
