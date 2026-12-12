@@ -1,12 +1,16 @@
 //! Read-only app-private Android receive object observation. The receiver
 //! journal decides visibility; directory entries cannot grant it.
 use opendrop_core::{journal::FileOffer, wire::MAX_FILE};
-use rustix::fs::{fcntl_getfl, openat, Mode, OFlags};
+use rustix::fs::{fcntl_getfl, open, openat, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
     io,
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
+    path::{Path, PathBuf},
 };
 
 const REFERENCE_PREFIX: &str = "android-inbox-v1/";
@@ -58,6 +62,55 @@ fn directory(parent: &File, name: &str) -> io::Result<File> {
     .into();
     check_directory(&dir, true)?;
     Ok(dir)
+}
+
+fn open_app_files_at(path: &Path) -> io::Result<File> {
+    let opened: File = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    check_directory(&opened, false)?;
+    Ok(opened)
+}
+
+fn canonical_pinned_app_files(path: &Path, pinned: &File) -> io::Result<PathBuf> {
+    // NOFOLLOW SQLite rejects even Android's system-owned ancestor alias
+    // before reaching the app directory. Resolve *only* Context.filesDir,
+    // after pinning its own directory without following the final component.
+    // The inbox, journal and object paths are never canonicalized.
+    let canonical = std::fs::canonicalize(path)?;
+    let original = pinned.metadata()?;
+    let resolved = open_app_files_at(&canonical)?.metadata()?;
+    if (original.dev(), original.ino()) != (resolved.dev(), resolved.ino()) {
+        return Err(denied());
+    }
+    Ok(canonical)
+}
+
+fn plain_absolute_path(path: &Path) -> bool {
+    let raw = path.as_os_str().as_bytes();
+    // Check the exact spelling passed to open. Path::components() removes
+    // some separators and dots; NOFOLLOW must still see the app directory
+    // itself as the final component, not a trailing structured suffix.
+    raw.first() == Some(&b'/')
+        && raw.len() <= 4096
+        && raw[1..]
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b".." && !part.contains(&0))
+}
+
+pub(crate) fn pin_app_files_root(path: &Path) -> io::Result<(File, PathBuf)> {
+    if !plain_absolute_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid OpenDrop app files root",
+        ));
+    }
+    let pinned = open_app_files_at(path)?;
+    let canonical = canonical_pinned_app_files(path, &pinned)?;
+    Ok((pinned, canonical))
 }
 
 pub(crate) struct ReceivedStorage {
@@ -188,6 +241,45 @@ mod tests {
     };
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn app_root_spelling_must_end_in_one_plain_directory_component() {
+        assert!(plain_absolute_path(Path::new("/app/files")));
+        for path in [
+            "app/files",
+            "/",
+            "/app//files",
+            "/app/files/",
+            "/app/files/.",
+            "/app/./files",
+            "/app/../files",
+        ] {
+            assert!(!plain_absolute_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn platform_parent_alias_resolves_only_to_the_same_pinned_app_files_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let platform = temp.path().join("app-data");
+        let files = platform.join("files");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir(&other).unwrap();
+        let alias = temp.path().join("platform-alias");
+        std::os::unix::fs::symlink(&platform, &alias).unwrap();
+        let original = alias.join("files");
+        let (pinned, canonical) = pin_app_files_root(&original).unwrap();
+        assert_eq!(canonical, files.canonicalize().unwrap());
+        assert!(canonical_pinned_app_files(&other, &pinned).is_err());
+        assert!(!files.join(INBOX_DIRECTORY).exists());
+
+        let leaf_alias = temp.path().join("files-alias");
+        std::os::unix::fs::symlink(&files, &leaf_alias).unwrap();
+        assert!(pin_app_files_root(&leaf_alias).is_err());
+        assert!(pin_app_files_root(Path::new("relative")).is_err());
+        assert!(pin_app_files_root(Path::new("/")).is_err());
+    }
 
     fn setup(bytes: &[u8]) -> (tempfile::TempDir, ReceivedStorage, String, FileOffer) {
         let temp = tempfile::tempdir().unwrap();

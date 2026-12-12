@@ -1,6 +1,6 @@
 //! Native Android Files read surface. Only the protected app provider calls
 //! this surface. No socket, approval, journal mutation or write descriptor.
-use crate::received_storage::{ReceivedStorage, INBOX_DIRECTORY};
+use crate::received_storage::{pin_app_files_root, ReceivedStorage, INBOX_DIRECTORY};
 use jni::{
     objects::{JClass, JObject, JString},
     sys::{jint, jlong, jobjectArray, jsize},
@@ -11,13 +11,7 @@ use opendrop_core::{
     journal::{AndroidInboxCatalog, CommittedAndroidObject},
     Error,
 };
-use rustix::fs::{open, Mode, OFlags};
-use std::{
-    fs::File,
-    io,
-    os::fd::IntoRawFd,
-    path::{Component, Path},
-};
+use std::{io, os::fd::IntoRawFd, path::Path};
 
 const JOURNAL_FILE: &str = "journal.sqlite";
 
@@ -39,24 +33,14 @@ fn catalog_failure(error: &Error, fallback: &'static str) -> &'static str {
 fn surface(root: &str) -> Result<Option<(AndroidInboxCatalog, ReceivedStorage)>, &'static str> {
     // Kotlin supplies Context.filesDir, not an Intent, peer or provider path.
     // Protect the known root and leaf anyway. Do not invent an app location.
-    let path = Path::new(root);
-    if root.len() > 4096
-        || !path.is_absolute()
-        || path.parent().is_none()
-        || path
-            .components()
-            .any(|p| !matches!(p, Component::RootDir | Component::Normal(_)))
-    {
-        return Err("catalog-app-root-invalid");
-    }
-    let dir: File = open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| "catalog-app-root-unavailable")?
-    .into();
-    let journal_path = path.join(INBOX_DIRECTORY).join(JOURNAL_FILE);
+    let (dir, canonical) = pin_app_files_root(Path::new(root)).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            "catalog-app-root-invalid"
+        } else {
+            "catalog-app-root-unavailable"
+        }
+    })?;
+    let journal_path = canonical.join(INBOX_DIRECTORY).join(JOURNAL_FILE);
     let storage = match ReceivedStorage::open_existing(&dir) {
         Ok(storage) => storage,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
