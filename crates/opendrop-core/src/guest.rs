@@ -367,12 +367,54 @@ impl GuestAdmission {
         monotonic.min(wall)
     }
 
+    /// Observe the exact open discovery generation without admitting a peer.
+    pub fn discovery_window(&self) -> Option<GuestDiscoveryWindow> {
+        let (wall_start, wall_end) = self.wall_window?;
+        let window = GuestDiscoveryWindow {
+            revoked: self.revoked.clone(),
+            monotonic_end: self.window?,
+            wall_start,
+            wall_end,
+        };
+        window.is_open().then_some(window)
+    }
+
+    /// Check under the same owner admission lock used for registering a
+    /// transport. An earlier window never inherits a newly opened grant.
+    pub fn owns_discovery_window(&self, window: &GuestDiscoveryWindow) -> bool {
+        Arc::ptr_eq(&self.revoked, &window.revoked) && window.is_open()
+    }
+
     /// Explicit owner revocation invalidates even previously admitted peers.
     /// Mere ten-minute discovery expiry does NOT revoke an accepted transfer.
     pub fn revoke_from_owner(&mut self) {
         self.revoked.store(true, Ordering::Release);
         self.window = None;
         self.wall_window = None;
+    }
+}
+
+/// Read-only witness for one foreground visibility generation. It can
+/// stop pre-admission discovery; it neither admits peers nor carries consent.
+/// An already admitted transfer instead uses its existing separate permit.
+#[derive(Debug, Clone)]
+pub struct GuestDiscoveryWindow {
+    revoked: Arc<AtomicBool>,
+    monotonic_end: Instant,
+    wall_start: SystemTime,
+    wall_end: SystemTime,
+}
+
+impl GuestDiscoveryWindow {
+    pub fn is_open(&self) -> bool {
+        self.is_open_at(Instant::now(), SystemTime::now())
+    }
+
+    fn is_open_at(&self, now: Instant, wall: SystemTime) -> bool {
+        !self.revoked.load(Ordering::Acquire)
+            && now < self.monotonic_end
+            && wall >= self.wall_start
+            && wall < self.wall_end
     }
 }
 
@@ -451,6 +493,43 @@ impl fmt::Display for GuestSpkiFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_generation_is_terminal_across_revoke_and_reopen() {
+        let mut owner = GuestAdmission::new_closed();
+        assert!(owner.discovery_window().is_none());
+        owner.open_at(Instant::now());
+        let old = owner.discovery_window().unwrap();
+        let in_flight = old.clone();
+        assert!(owner.owns_discovery_window(&old));
+        assert_eq!(owner.started, 0); // observation is not admission
+        assert!(!GuestAdmission::new_closed().owns_discovery_window(&old));
+        owner.revoke_from_owner();
+        assert!(!old.is_open());
+        assert!(owner.discovery_window().is_none());
+        owner.open_at(Instant::now());
+        let current = owner.discovery_window().unwrap();
+        assert!(owner.owns_discovery_window(&current));
+        assert!(!in_flight.is_open());
+        assert!(!owner.owns_discovery_window(&in_flight));
+        owner.open_at(Instant::now()); // renewed visibility also retires the last generation
+        assert!(!owner.owns_discovery_window(&current));
+    }
+
+    #[test]
+    fn discovery_expiry_does_not_shorten_an_admitted_guests_existing_permit() {
+        let mut owner = GuestAdmission::new_closed();
+        owner.open_at(Instant::now());
+        let window = owner.discovery_window().unwrap();
+        let permit = owner.admit().unwrap();
+        assert!(window.is_open_at(Instant::now(), window.wall_start));
+        assert!(!window.is_open_at(window.monotonic_end, window.wall_start));
+        assert!(!window.is_open_at(Instant::now(), window.wall_end));
+        assert!(!window.is_open_at(Instant::now(), window.wall_start - Duration::from_secs(1)));
+        assert!(permit.valid_at(window.monotonic_end));
+        owner.revoke_from_owner();
+        assert!(!permit.is_active());
+    }
 
     fn spki(marker: u8) -> P256Spki {
         let mut der = [0u8; 91];

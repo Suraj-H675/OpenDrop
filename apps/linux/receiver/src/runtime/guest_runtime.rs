@@ -7,7 +7,8 @@ use super::{
     HANDSHAKE_LIMIT, IO_TICK, OFFER_LIMIT,
 };
 use opendrop_core::guest::{
-    GuestAdmission, GuestHello, GuestTranscript, TlsSide, TransferSide, HELLO_LEN,
+    GuestAdmission, GuestDiscoveryWindow, GuestHello, GuestTranscript, TlsSide, TransferSide,
+    HELLO_LEN,
 };
 use opendrop_core::guest_recovery::{GuestOfferV1, GuestRecoveryCredential};
 use opendrop_core::guest_tls::{
@@ -147,12 +148,43 @@ fn complete_rpk_tls(
 /// whereas guest prefaces are ODGH/ODGR. Neither mode may fall back to the
 /// other after a rejected key or malformed introduction.
 pub(super) fn route_connection(
+    socket: TcpStream,
+    paired: Option<Arc<rustls::ServerConfig>>,
+    guest: Option<&Arc<GuestConfig>>,
+    journal_path: &Path,
+    ui: &SyncSender<UiEvent>,
+    running: &AtomicBool,
+) -> Result<(), &'static str> {
+    dispatch_connection(socket, paired, guest, journal_path, ui, running, None)
+}
+
+pub(super) fn route_nearby_connection(
+    socket: TcpStream,
+    guest: &Arc<GuestConfig>,
+    journal_path: &Path,
+    ui: &SyncSender<UiEvent>,
+    running: &AtomicBool,
+    visibility: &GuestDiscoveryWindow,
+) -> Result<(), &'static str> {
+    dispatch_connection(
+        socket,
+        None,
+        Some(guest),
+        journal_path,
+        ui,
+        running,
+        Some(visibility),
+    )
+}
+
+fn dispatch_connection(
     mut socket: TcpStream,
     paired: Option<Arc<rustls::ServerConfig>>,
     guest: Option<&Arc<GuestConfig>>,
     journal_path: &Path,
     ui: &SyncSender<UiEvent>,
     running: &AtomicBool,
+    discovery: Option<&GuestDiscoveryWindow>,
 ) -> Result<(), &'static str> {
     socket
         .set_read_timeout(Some(IO_TICK))
@@ -163,6 +195,9 @@ pub(super) fn route_connection(
     let start = Instant::now();
     let mut prefix = [0u8; 4];
     loop {
+        if discovery.is_some_and(|window| !window.is_open()) {
+            return Err("guest discovery ended before transport handoff");
+        }
         if !running.load(Ordering::Acquire) || start.elapsed() >= HANDSHAKE_LIMIT {
             return Err("connection preface timeout");
         }
@@ -185,12 +220,14 @@ pub(super) fn route_connection(
             journal_path,
             ui,
             running,
+            discovery,
         ),
         RECOVERY_MAGIC => serve_recovery(
             socket,
             guest.ok_or("guest receipt recovery unavailable")?,
             journal_path,
             running,
+            discovery,
         ),
         _ => {
             let paired = paired.ok_or("no legacy paired TLS identity configured")?;
@@ -342,15 +379,24 @@ fn serve_guest(
     journal_path: &Path,
     ui: &SyncSender<UiEvent>,
     running: &AtomicBool,
+    discovery: Option<&GuestDiscoveryWindow>,
 ) -> Result<(), &'static str> {
     // No reply or stable local SPKI before local Everyone is active.
-    let permit = guest
-        .admission
-        .lock()
-        .map_err(|_| "guest admission lock")?
-        .admit()
-        .map_err(|_| "guest visibility closed")?;
-    let transport = connected_guest(guest)?;
+    let mut admission = guest.admission.lock().map_err(|_| "guest admission lock")?;
+    if discovery.is_some_and(|window| !admission.owns_discovery_window(window)) {
+        return Err("guest discovery was superseded before admission");
+    }
+    let permit = admission.admit().map_err(|_| "guest visibility closed")?;
+    let transport = if discovery.is_some() {
+        // Same lock order as UI revocation: the owner can cancel the exact
+        // registered transport, not accidentally admit the old socket anew.
+        let transport = connected_guest(guest)?;
+        drop(admission);
+        transport
+    } else {
+        drop(admission);
+        connected_guest(guest)?
+    };
     let mut hello = [0u8; HELLO_LEN];
     read_tcp(&mut socket, &mut hello, running, &transport.live)?;
     let client = GuestHello::parse(&hello).map_err(|_| "invalid guest hello")?;
@@ -464,8 +510,21 @@ fn serve_recovery(
     guest: &GuestConfig,
     journal_path: &Path,
     running: &AtomicBool,
+    discovery: Option<&GuestDiscoveryWindow>,
 ) -> Result<(), &'static str> {
-    let transport = connected_guest(guest)?;
+    let transport = if let Some(window) = discovery {
+        let admission = guest.admission.lock().map_err(|_| "guest admission lock")?;
+        if !admission.owns_discovery_window(window) {
+            return Err("guest discovery was superseded before receipt handoff");
+        }
+        // Register the exact current transport under owner lock without using
+        // a fresh file-admission permit. Existing receipt authorization is unchanged.
+        let transport = connected_guest(guest)?;
+        drop(admission);
+        transport
+    } else {
+        connected_guest(guest)?
+    };
     let mut introduction = [0u8; RECOVERY_PREFACE_LEN];
     read_tcp(&mut socket, &mut introduction, running, &transport.live)?;
     if &introduction[..4] != RECOVERY_MAGIC {

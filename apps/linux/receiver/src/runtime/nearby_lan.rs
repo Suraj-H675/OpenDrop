@@ -8,8 +8,9 @@
 //! Ethernet/Wi-Fi link per foreground session. VPN, cellular, USB, virtual
 //! interfaces, multiple ambiguous links and unsupported containers fail
 //! closed rather than silently selecting the default route.
-use super::reverse_tcp::{connect_exact, DirectWifiRoute};
+use super::reverse_tcp::{connect_exact_during_discovery, DirectWifiRoute};
 use libc::{self, c_void, sockaddr_in, socklen_t};
+use opendrop_core::guest::GuestDiscoveryWindow;
 use opendrop_core::nearby::{
     AdvertisedRole, DiscoveryRejection, NearbyBeacon, NearbyCandidate, TcpDirection,
     NEARBY_TCP_PORT, NEARBY_UDP_PORT,
@@ -164,7 +165,12 @@ pub(super) fn directed_broadcast(link: &LocalLink) -> Ipv4Addr {
 /// same *guest* protocol handler accepts either a normal incoming LAN TCP
 /// connection or a connection Linux initiates to a phone hotspot listener.
 /// A single physical session wins, and no automatic retry/replay occurs.
-pub(super) fn wait_for_nearby_transfer(running: &AtomicBool) -> io::Result<TcpStream> {
+pub(super) fn wait_for_nearby_transfer(
+    running: &AtomicBool,
+    visibility: &GuestDiscoveryWindow,
+) -> io::Result<TcpStream> {
+    let live = || running.load(Ordering::Acquire) && visibility.is_open();
+    require_discovery_live(&live, NearbyCounts::default())?;
     let link = detect_one_physical_link().map_err(|error| {
         diagnostic_error(
             NearbyFailure::NoPrivateLink,
@@ -174,6 +180,7 @@ pub(super) fn wait_for_nearby_transfer(running: &AtomicBool) -> io::Result<TcpSt
     })?;
     wait_on_link(
         running,
+        &live,
         link,
         LinkKind::ProductionPhysical,
         SESSION_DISCOVERY_DEADLINE,
@@ -196,7 +203,13 @@ pub(super) fn wait_for_hosted_netns(
     deadline: Duration,
 ) -> io::Result<TcpStream> {
     validate_hosted_netns_link(&link)?;
-    wait_on_link(running, link, LinkKind::IsolatedCiVeth, deadline)
+    wait_on_link(
+        running,
+        &|| running.load(Ordering::Acquire),
+        link,
+        LinkKind::IsolatedCiVeth,
+        deadline,
+    )
 }
 
 #[cfg(all(test, feature = "hosted-guest-fixture", debug_assertions))]
@@ -249,19 +262,33 @@ pub(super) fn validate_hosted_netns_link(link: &LocalLink) -> io::Result<()> {
     Ok(())
 }
 
+fn require_discovery_live(live: &dyn Fn() -> bool, stats: NearbyCounts) -> io::Result<()> {
+    if live() {
+        return Ok(());
+    }
+    Err(diagnostic_error(
+        NearbyFailure::Cancelled,
+        stats,
+        io::ErrorKind::Interrupted,
+    ))
+}
+
 fn wait_on_link(
     running: &AtomicBool,
+    live: &dyn Fn() -> bool,
     link: LocalLink,
     kind: LinkKind,
     deadline: Duration,
 ) -> io::Result<TcpStream> {
     let mut stats = NearbyCounts::default();
+    require_discovery_live(live, stats)?;
     let tcp = TcpListener::bind(SocketAddrV4::new(link.source, NEARBY_TCP_PORT))
         .map_err(|e| diagnostic_error(NearbyFailure::TcpListenerBind, stats, e.kind()))?;
     tcp.set_nonblocking(true)
         .map_err(|e| diagnostic_error(NearbyFailure::TcpListenerBind, stats, e.kind()))?;
     // UDP wildcard is *device-bound* using SO_BINDTODEVICE. In contrast,
     // TCP is never bound to a wildcard interface.
+    require_discovery_live(live, stats)?;
     let udp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, NEARBY_UDP_PORT))
         .map_err(|e| diagnostic_error(NearbyFailure::UdpSocketBind, stats, e.kind()))?;
     bind_one_interface(&udp, &link)
@@ -277,7 +304,7 @@ fn wait_on_link(
     let started = Instant::now();
     let mut next_announcement = Instant::now();
     let mut attempts = 0u32;
-    while running.load(Ordering::Acquire) && started.elapsed() < deadline {
+    while live() && started.elapsed() < deadline {
         // Recheck link and allow owner cancellation BEFORE any SYN or beacon.
         match kind {
             LinkKind::ProductionPhysical => {
@@ -294,10 +321,12 @@ fn wait_on_link(
         }
         if Instant::now() >= next_announcement {
             // A broadcast failure must not trigger a WAN or DNS fallback.
+            require_discovery_live(live, stats)?;
             udp.send_to(&beacon, broadcast)
                 .map_err(|e| diagnostic_error(NearbyFailure::UdpSend, stats, e.kind()))?;
             next_announcement = Instant::now() + BEACON_INTERVAL;
         }
+        require_discovery_live(live, stats)?;
         if let Ok((socket, source)) = tcp.accept() {
             if let SocketAddr::V4(v4) = source {
                 let candidate =
@@ -310,6 +339,7 @@ fn wait_on_link(
                 {
                     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
                     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+                    require_discovery_live(live, stats)?;
                     return Ok(socket);
                 }
             }
@@ -332,25 +362,27 @@ fn wait_on_link(
                     continue;
                 };
                 // Actual TCP source bind / Wi-Fi interface and destination
-                // validation are enforced again by connect_exact().
+                // validation are enforced again by the exact source-bound connector.
                 let route = DirectWifiRoute {
                     interface: link.interface.clone(),
                     source: link.source,
                     peer: candidate.peer,
                 };
+                require_discovery_live(live, stats)?;
                 NearbyCounts::bump(&mut stats.tcp_attempts);
-                return connect_exact(&route, running, {
+                return connect_exact_during_discovery(
+                    &route,
+                    running,
                     match kind {
                         LinkKind::ProductionPhysical => false,
                         #[cfg(all(feature = "hosted-guest-fixture", debug_assertions))]
                         LinkKind::IsolatedCiVeth => true,
-                    }
-                })
+                    },
+                    live,
+                )
                 .map_err(|e| {
                     diagnostic_error(
-                        if !running.load(Ordering::Acquire)
-                            || e.kind() == io::ErrorKind::Interrupted
-                        {
+                        if !live() || e.kind() == io::ErrorKind::Interrupted {
                             NearbyFailure::Cancelled
                         } else {
                             NearbyFailure::TcpConnect
@@ -369,7 +401,7 @@ fn wait_on_link(
             Err(e) => return Err(diagnostic_error(NearbyFailure::UdpReceive, stats, e.kind())),
         }
     }
-    let class = stats.timeout_class(running.load(Ordering::Acquire));
+    let class = stats.timeout_class(live());
     Err(diagnostic_error(
         class,
         stats,
@@ -384,6 +416,22 @@ fn wait_on_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_revocation_fails_gate_without_stopping_receiver_window() {
+        let running = AtomicBool::new(true);
+        let visible = AtomicBool::new(true);
+        let live = || running.load(Ordering::Acquire) && visible.load(Ordering::Acquire);
+        assert!(require_discovery_live(&live, NearbyCounts::default()).is_ok());
+        visible.store(false, Ordering::Release);
+        assert_eq!(
+            require_discovery_live(&live, NearbyCounts::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(running.load(Ordering::Acquire));
+    }
+
     #[test]
     fn broadcast_derived_from_actual_link_prefix() {
         let link = LocalLink {

@@ -132,7 +132,18 @@ pub(super) fn connect_exact(
     running: &AtomicBool,
     test_loopback: bool,
 ) -> io::Result<TcpStream> {
-    connect(route, running, test_loopback, None)
+    connect(route, running, test_loopback, None, None)
+}
+
+// Source and route rules are identical; only the original visibility
+// generation may keep this particular pre-admission connector running.
+pub(super) fn connect_exact_during_discovery(
+    route: &DirectWifiRoute,
+    running: &AtomicBool,
+    test_loopback: bool,
+    discovery_live: &dyn Fn() -> bool,
+) -> io::Result<TcpStream> {
+    connect(route, running, test_loopback, None, Some(discovery_live))
 }
 
 // The sender pins the observed kernel interface index, not just its reusable
@@ -152,6 +163,7 @@ pub(super) fn connect_selected(
             awake,
             receipt: None,
         }),
+        None,
     )
 }
 
@@ -172,6 +184,7 @@ pub(super) fn connect_receipt_selected(
             awake,
             receipt: Some((receipt, fresh_until)),
         }),
+        None,
     )
 }
 
@@ -226,9 +239,11 @@ fn connect(
     running: &AtomicBool,
     test_loopback: bool,
     owner_route: Option<SelectedOwner<'_>>,
+    discovery_live: Option<&dyn Fn() -> bool>,
 ) -> io::Result<TcpStream> {
     let live = || {
         running.load(Ordering::Acquire)
+            && discovery_live.is_none_or(|current| current())
             && owner_route
                 .is_none_or(|owner| owner.awake.is_current() && owner.receipt_time_left().is_ok())
     };
@@ -367,7 +382,7 @@ fn connect(
             "source or direct subnet changed during connector handshake",
         ));
     }
-    if owner_route.is_some() && !live() {
+    if (owner_route.is_some() || discovery_live.is_some()) && !live() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "original owner stopped during TCP initiation",

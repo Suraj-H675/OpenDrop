@@ -808,29 +808,29 @@ fn serve_one_automatically_discovered_guest(
     let _ = ui.try_send(UiEvent::Status(
         b"Choose Everyone to receive one nearby verified share.\0",
     ));
-    while running.load(Ordering::Acquire) {
-        if guest
+    let visibility = loop {
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(window) = guest
             .admission
             .lock()
             .ok()
-            .is_some_and(|admission| !admission.remaining_visibility().is_zero())
+            .and_then(|admission| admission.discovery_window())
         {
-            break;
+            break window;
         }
         thread::sleep(Duration::from_millis(80));
-    }
-    if !running.load(Ordering::Acquire) {
-        return;
-    }
-    match nearby_lan::wait_for_nearby_transfer(&running) {
+    };
+    match nearby_lan::wait_for_nearby_transfer(&running, &visibility) {
         Ok(stream) => {
-            let outcome = guest_runtime::route_connection(
+            let outcome = guest_runtime::route_nearby_connection(
                 stream,
-                None,
-                Some(&guest),
+                &guest,
                 &journal_path,
                 &ui,
                 &running,
+                &visibility,
             );
             let message = if outcome.is_ok() {
                 "Nearby guest session ended. Never infer success without authenticated Complete."
