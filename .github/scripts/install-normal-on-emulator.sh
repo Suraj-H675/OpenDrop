@@ -58,16 +58,15 @@ stop_fixture_process() {
   ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
 }
 require_nearby_retry_receipt() {
-  local result="$1"
-  [[ "$(grep -Ec '^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:nearby-retry-ui$' <<< "$result")" == 1 ]] &&
-    [[ "$(grep -Fxc 'S1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET' <<< "$result")" == 1 ]] &&
-    [[ "$(grep -c '^INSTRUMENTATION_CODE:' <<< "$result")" == 1 ]] &&
-    grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result" &&
-    ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: (shortMsg|longMsg)=|^INSTRUMENTATION_(FAILED|ABORTED):' <<< "$result"
+  # Android's pretty printer omits the final code when a stream is present.
+  # This phase returns exactly one stream in raw mode. Reject extra lines,
+  # including duplicate markers, extra codes and raw terminal onError output.
+  local expected=$'INSTRUMENTATION_RESULT: stream=S1E_ANDROID_ART_PASS:nearby-retry-ui\nS1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET\nINSTRUMENTATION_CODE: -1'
+  [[ "$1" == "$expected" ]]
 }
 run_nearby_retry_ui() {
   local result
-  if ! result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase nearby-retry-ui \
+  if ! result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -r -e phase nearby-retry-ui \
     org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"; then
     printf '%s\n' "$result"
     echo 'Hosted nearby retry instrumentation did not complete' >&2
