@@ -159,32 +159,43 @@ class AndroidGuestBridge internal constructor(
             }
         }
         val socket = route.socketFactory.createSocket()
-        synchronized(this) {
-            check(!cancelled.get() && connectingSocket == null &&
-                activeSocket == null && activeListener == null)
-            connectingSocket = socket
-        }
+        var parcel: ParcelFileDescriptor? = null
+        var duplicate: ParcelFileDescriptor? = null
+        var handedOff = false
         try {
+            synchronized(this) {
+                check(!cancelled.get() && connectingSocket == null &&
+                    activeSocket == null && activeListener == null)
+                connectingSocket = socket
+            }
             socket.connect(InetSocketAddress(peer, port), 8000)
             check(!cancelled.get()) { "Foreground session was cancelled" }
             socket.soTimeout = 250
-            // Android API 26–28: fromSocket() may borrow an original fd.
-            // dup() gives Rust its own fd; keep the wrapper and Socket alive
-            // until cancellation rather than allowing premature GC.
-            val parcel = ParcelFileDescriptor.fromSocket(socket)
-            val descriptor = parcel.dup().detachFd()
-            synchronized(this) {
-                check(!cancelled.get())
+            // fromSocket may borrow the Socket's fd before API 29. Keep both
+            // Java owners alive on success and duplicate for Rust's sole owner.
+            val wrapped = ParcelFileDescriptor.fromSocket(socket)
+            parcel = wrapped
+            val pending = wrapped.dup()
+            duplicate = pending
+            return synchronized(this) {
+                check(!cancelled.get() && connectingSocket === socket)
+                // Until these checks pass Java still owns and can close the
+                // duplicate. Nothing fallible follows detachment on success.
+                val descriptor = pending.detachFd()
                 activeSocket = socket
-                activeParcel = parcel
+                activeParcel = wrapped
+                connectingSocket = null
+                handedOff = true
+                descriptor
             }
-            return descriptor
-        } catch (error: Exception) {
-            socket.close()
-            throw error
         } finally {
-            synchronized(this) {
-                if (connectingSocket === socket) connectingSocket = null
+            if (!handedOff) {
+                runCatching { duplicate?.close() }
+                runCatching { socket.close() }
+                runCatching { parcel?.close() }
+                synchronized(this) {
+                    if (connectingSocket === socket) connectingSocket = null
+                }
             }
         }
     }
