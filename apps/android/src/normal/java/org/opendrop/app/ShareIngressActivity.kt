@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.content.DialogInterface
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -32,6 +34,14 @@ class ShareIngressActivity : Activity() {
     private var resumedForInput = false
     private var discovery: NearbyLocalDiscovery? = null
     private val nearby = NearbyRecipients()
+    private val nearbyHandler = Handler(Looper.getMainLooper())
+    private val nearbyPresence = NearbyPresenceTicker(
+        nearby, SystemClock::elapsedRealtime, nearbyHandler::postDelayed, nearbyHandler::removeCallbacks,
+        { updateStatus("Finding nearby OpenDrop devices. Unverified names cannot establish trust.") },
+    ) { count ->
+        updateStatus(if (count == 0) "No nearby receiver seen recently. Keep OpenDrop open on the receiving device."
+        else "$count nearby candidate(s). Choose a recipient, then compare the ten-digit code on both devices.")
+    }
     private var sources: List<SharedFile> = emptyList()
     private val nearbyStatus = NearbyStatusPolicy()
 
@@ -119,6 +129,7 @@ class ShareIngressActivity : Activity() {
     }
 
     private fun stopDiscovery() {
+        nearbyPresence.stop()
         nearby.stop() // retire even already-queued worker callbacks before closing the socket
         discovery?.close()
         discovery = null
@@ -127,6 +138,7 @@ class ShareIngressActivity : Activity() {
     private fun startDiscovery() {
         if (!foreground || discovery != null || sending || isFinishing || isDestroyed) return
         val scan = nearby.start()
+        nearbyPresence.start(scan)
         fun unavailable(message: String) = runOnUiThread {
             if (nearby.isCurrent(scan)) {
                 stopDiscovery()
@@ -136,9 +148,9 @@ class ShareIngressActivity : Activity() {
         val next = NearbyLocalDiscovery(this, { candidate, lan, receivedAt ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    val count = nearby.observe(scan, candidate, lan, receivedAt, SystemClock.elapsedRealtime())
-                    if (count != null) updateStatus("$count nearby candidate(s). " +
-                        "Choose a recipient, then compare the ten-digit code on both devices.")
+                    if (nearby.observe(scan, candidate, lan, receivedAt, SystemClock.elapsedRealtime()) != null) {
+                        nearbyPresence.observed(scan)
+                    }
                 }
             }
         }, ::unavailable)
@@ -186,6 +198,7 @@ class ShareIngressActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumedForInput = true
+        nearbyPresence.resume()
     }
 
     override fun onPause() {

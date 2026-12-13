@@ -29,8 +29,10 @@ internal class NearbyRecipients {
 
     fun isCurrent(owner: Scan) = scan === owner
 
+    private val freshnessMilliseconds = 12_000L
+
     private fun fresh(seen: Long, now: Long) =
-        seen >= 0 && now >= seen && now - seen <= 12_000L
+        seen >= 0 && now >= seen && now - seen <= freshnessMilliseconds
 
     private fun expire(now: Long) {
         entries.entries.removeAll { !fresh(it.value.seen, now) }
@@ -59,8 +61,82 @@ internal class NearbyRecipients {
         return entries.values.map { it.choice }
     }
 
+    data class Presence(val count: Int, val refreshAfterMillis: Long?)
+
+    fun presence(owner: Scan, now: Long): Presence? {
+        if (!isCurrent(owner)) return null
+        expire(now)
+        val next = entries.values.minOfOrNull { freshnessMilliseconds - (now - it.seen) + 1 }
+        return Presence(entries.size, next)
+    }
+
     fun stillVisible(choice: Choice, now: Long): Boolean {
         expire(now)
         return entries[choice.candidate]?.choice === choice
+    }
+}
+
+/** Main-thread UI count only. A passive expiry wake neither searches nor grants a route. */
+internal class NearbyPresenceTicker(
+    private val recipients: NearbyRecipients,
+    private val clock: () -> Long,
+    private val post: (Runnable, Long) -> Boolean,
+    private val remove: (Runnable) -> Unit,
+    private val publishStarting: () -> Unit,
+    private val publish: (Int) -> Unit,
+) {
+    private var scan: NearbyRecipients.Scan? = null
+    private var publishedCount: Int? = null
+    private var wake: Runnable? = null
+    private var wakesAt = 0L
+
+    fun start(owner: NearbyRecipients.Scan) {
+        if (!recipients.isCurrent(owner)) return
+        stop()
+        scan = owner
+        // A retained positive count belongs to the retired scan even if
+        // this new scan receives no packets.
+        publishStarting()
+    }
+
+    fun stop() {
+        val old = wake
+        wake = null
+        scan = null
+        publishedCount = null
+        old?.let(remove)
+    }
+
+    fun resume() {
+        if (publishedCount != null) scan?.let(::observed)
+    }
+
+    fun observed(owner: NearbyRecipients.Scan) {
+        if (scan !== owner) return
+        val now = clock()
+        val state = recipients.presence(owner, now) ?: return
+        if (publishedCount != state.count) {
+            publishedCount = state.count
+            publish(state.count)
+        }
+        val delay = state.refreshAfterMillis
+        // elapsedRealtime includes sleep, while Handler delay uses uptime.
+        // Re-sample after lifecycle resume and at every queued wake.
+        val due = if (delay == null || delay > Long.MAX_VALUE - now) null else now + delay
+        if (due != null && wake != null && wakesAt <= due) return
+        val old = wake
+        wake = null
+        old?.let(remove)
+        if (due == null || delay == null) return
+        val next = object : Runnable {
+            override fun run() {
+                if (wake !== this || scan !== owner) return
+                wake = null
+                observed(owner)
+            }
+        }
+        wake = next
+        wakesAt = due
+        if (!post(next, delay)) wake = null
     }
 }
