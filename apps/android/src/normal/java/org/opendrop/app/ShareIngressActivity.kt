@@ -33,7 +33,12 @@ class ShareIngressActivity : Activity() {
     private val recipientChoices = RecipientChoiceOwner<AlertDialog> { it.dismiss() }
     private val recoveryQuery = RecoveryQueryPermit()
     private var resumedForInput = false
-    private var discovery: NearbyLocalDiscovery? = null
+    private var discovery: NearbyDiscoverySession? = null
+    // Private instance seam only; the app never selects a different factory
+    // from intents, settings, global state or any user/peer input.
+    private var discoveryFactory = NearbyDiscoveryFactory { candidate, unavailable ->
+        NearbyLocalDiscovery(this, candidate, unavailable)
+    }
     private var nearbyRetryAvailable = false
     private val nearby = NearbyRecipients()
     private val nearbyHandler = Handler(Looper.getMainLooper())
@@ -176,7 +181,7 @@ class ShareIngressActivity : Activity() {
                 setNearbyRetry(true)
             }
         }
-        val next = NearbyLocalDiscovery(this, { candidate, lan, receivedAt ->
+        val next = discoveryFactory.create({ candidate, lan, receivedAt ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     if (nearby.observe(scan, candidate, lan, receivedAt, SystemClock.elapsedRealtime()) != null) {

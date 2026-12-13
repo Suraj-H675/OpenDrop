@@ -108,6 +108,17 @@ internal object NearbyLocalWire {
     }
 }
 
+internal interface NearbyDiscoverySession : Closeable {
+    fun start()
+}
+
+internal fun interface NearbyDiscoveryFactory {
+    fun create(
+        onCandidate: (NearbyLocalWire.Candidate, ObservedLan, Long) -> Unit,
+        onUnavailable: (String) -> Unit,
+    ): NearbyDiscoverySession
+}
+
 /** Receives candidates on exactly one OS-selected local Wi-Fi/Ethernet Network.
  * No discovery across cellular or an ambiguous multi-homed environment.
  */
@@ -115,12 +126,12 @@ internal class NearbyLocalDiscovery(
     context: Context,
     private val onCandidate: (NearbyLocalWire.Candidate, ObservedLan, Long) -> Unit,
     private val onUnavailable: (String) -> Unit,
-) : Closeable {
+) : NearbyDiscoverySession {
     private val app = context.applicationContext
     private val live = AtomicBoolean(false)
     @Volatile private var socket: DatagramSocket? = null
 
-    fun start() {
+    override fun start() {
         check(live.compareAndSet(false, true))
         val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val available = cm.allNetworks.mapNotNull { network ->

@@ -21,20 +21,44 @@ import android.widget.EditText
  */
 class GuestRuntimeInstrumentation : Instrumentation() {
     private var phase = ""
+    private var nearbyRetryUi: NearbyRetryUiChecks? = null
     // Public test-only checkpoints permit precise runtime diagnosis without
     // exposing device identifiers, URI metadata, credential bytes or logs.
     private var checkpoint = "instrumentation-start"
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         phase = arguments?.getString("phase") ?: "missing"
+        if (phase == "nearby-retry-ui") nearbyRetryUi = NearbyRetryUiChecks(this)
         start()
     }
+
+    override fun newActivity(loader: ClassLoader, className: String, intent: Intent): Activity {
+        val lab = nearbyRetryUi
+        if (lab != null) lab.checkLaunchRequest(className, intent)
+        val activity = super.newActivity(loader, className, intent)
+        // ActivityThread calls newActivity before attaching/creating the real Activity.
+        if (lab != null) lab.installBeforeLifecycle(activity)
+        return activity
+    }
+
+    override fun callActivityOnStart(activity: Activity) {
+        // Independent fail-closed check before any app onStart could start discovery.
+        nearbyRetryUi?.requireInstalled(activity)
+        super.callActivityOnStart(activity)
+    }
+
     override fun onStart() {
         val output = Bundle()
         try {
             var moveSupport: String? = null
             var restartWitness: String? = null
+            var nearbyRetryWitness = false
             when (phase) {
+                "nearby-retry-ui" -> {
+                    checkpoint = "nearby-retry-no-socket"
+                    checkNotNull(nearbyRetryUi).verify()
+                    nearbyRetryWitness = true
+                }
                 "private-inbox-move" -> {
                     checkpoint = "private-no-replace-storage"
                     moveSupport = PrivateInboxMoveTest.verify(targetContext)
@@ -72,6 +96,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
             output.putString("stream", buildString {
                 append("S1E_ANDROID_ART_PASS:")
                 append(phase)
+                if (nearbyRetryWitness) append("\nS1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET")
                 moveSupport?.let { append("\nS1E_ANDROID_PRIVATE_INBOX_MOVE:").append(it) }
                 restartWitness?.let {
                     append("\nS1E_ANDROID_FILE_JOURNAL_RESTART:").append(it)

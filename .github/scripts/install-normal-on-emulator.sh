@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Hosted disposable emulator only. Do not open the app UI, grant permissions or
-# replace something already installed. Scope every device operation by serial.
+# Hosted disposable emulator only. The sole Activity phase injects inert discovery
+# before onStart. Do not grant permissions, replace an app or start peer traffic.
+# Scope every emulator operation by serial.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
 [[ -z "${ADB_SERVER_SOCKET:-}${ANDROID_ADB_SERVER_ADDRESS:-}${ANDROID_ADB_SERVER_PORT:-}${ADB_SERVER_PORT:-}" ]]
@@ -51,10 +52,29 @@ run_storage_phase() {
 # Fail closed if its exact process is present before the restart witness.
 stop_fixture_process() {
   local stopped
-  "${device[@]}" shell am force-stop "$pkg"
-  stopped="$( "${device[@]}" shell ps -A -o NAME | tr -d '\r' )"
-  grep -Eq '^NAME[[:space:]]*$' <<< "$stopped"
+  "${device[@]}" shell am force-stop "$pkg" || return 1
+  stopped="$( "${device[@]}" shell ps -A -o NAME | tr -d '\r' )" || return 1
+  grep -Eq '^NAME[[:space:]]*$' <<< "$stopped" || return 1
   ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
+}
+require_nearby_retry_receipt() {
+  local result="$1"
+  [[ "$(grep -Ec '^(INSTRUMENTATION_RESULT: stream=)?S1E_ANDROID_ART_PASS:nearby-retry-ui$' <<< "$result")" == 1 ]] &&
+    [[ "$(grep -Fxc 'S1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET' <<< "$result")" == 1 ]] &&
+    [[ "$(grep -c '^INSTRUMENTATION_CODE:' <<< "$result")" == 1 ]] &&
+    grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result" &&
+    ! grep -Eq 'S1E_ANDROID_ART_FAIL:|INSTRUMENTATION_RESULT: (shortMsg|longMsg)=|^INSTRUMENTATION_(FAILED|ABORTED):' <<< "$result"
+}
+run_nearby_retry_ui() {
+  local result
+  if ! result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase nearby-retry-ui \
+    org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"; then
+    printf '%s\n' "$result"
+    echo 'Hosted nearby retry instrumentation did not complete' >&2
+    return 1
+  fi
+  printf '%s\n' "$result"
+  require_nearby_retry_receipt "$result" || { echo 'Missing or invalid no-socket Activity receipt' >&2; return 1; }
 }
 run_storage_phase downloads-provider
 stop_fixture_process
@@ -63,9 +83,24 @@ run_storage_phase received-files-provider
 stop_fixture_process
 run_storage_phase received-files-restart
 run_storage_phase private-inbox-move
-"${device[@]}" uninstall "$pkg.test"
-"${device[@]}" uninstall "$pkg"
-after="$(packages)"
-! grep -Fxq "package:$pkg" <<< "$after" || { echo 'Package not removed' >&2; exit 1; }
-! grep -Fxq "package:$pkg.test" <<< "$after" || exit 1
-printf 'Normal APK %s: installed byte-for-byte, exercised scoped Downloads and read-only Android Files, and removed on a fresh API 35 x86-64 emulator. No app UI or peer transfer.\n' "$local_hash"
+nearby_status=0
+if stop_fixture_process; then
+  run_nearby_retry_ui || nearby_status=$?
+else
+  echo 'Refused nearby retry phase: previous target process not confirmed stopped' >&2
+  nearby_status=1
+fi
+# Preserve any phase failure, but attempt each exact uninstall and final
+# presence check even if the nearby test threw, crashed or timed out.
+cleanup_status=0
+"${device[@]}" uninstall "$pkg.test" || cleanup_status=1
+"${device[@]}" uninstall "$pkg" || cleanup_status=1
+after="$(packages)" || cleanup_status=1
+if grep -Fxq "package:$pkg" <<< "$after" || grep -Fxq "package:$pkg.test" <<< "$after"; then
+  cleanup_status=1
+fi
+if [[ "$cleanup_status" != 0 ]]; then
+  echo 'Exact hosted APK cleanup not verified' >&2
+fi
+[[ "$nearby_status" == 0 && "$cleanup_status" == 0 ]] || exit 1
+printf 'Normal APK %s: verified install, scoped storage, and inert Search again UI on a fresh API 35 x86-64 emulator; both packages removed. No peer transfer.\n' "$local_hash"
