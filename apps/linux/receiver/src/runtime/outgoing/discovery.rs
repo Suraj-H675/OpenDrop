@@ -311,62 +311,140 @@ impl SelectedReceiptRoute {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ChooseFailure {
+    Stopped,
+    NoSupportedLink,
+    LinkChanged,
+    ReceiverNotSelected,
+    ReceiverNotVerified,
+    DiscoveryUnavailable,
+    PeerUnreachable,
+}
+
+impl ChooseFailure {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Stopped => "Sharing stopped before the file offer. No file was sent.",
+            Self::NoSupportedLink => "OpenDrop couldn’t verify one supported private Wi-Fi link on this computer. Check its Wi-Fi and reopen Send. No file was sent.",
+            Self::LinkChanged => "OpenDrop couldn’t verify that the original Wi-Fi link stayed available. Reopen Send to choose the receiver again. No file was sent.",
+            Self::ReceiverNotSelected => "No receiver was selected in time. Keep the receiver open on the same private Wi-Fi, then reopen Send. No file was sent.",
+            Self::ReceiverNotVerified => "OpenDrop couldn’t verify that the selected receiver was still nearby. Keep its receiving screen open and choose it again in a new share. No file was sent.",
+            Self::DiscoveryUnavailable => "OpenDrop couldn’t use local discovery on this link. Check that both devices are on the same private Wi-Fi. No file was sent.",
+            Self::PeerUnreachable => "The selected receiver showed up, but OpenDrop couldn’t connect. Check that its receiving screen is still open on the same private Wi-Fi. No file was sent.",
+        }
+    }
+}
+
+/// A read-only usability check before the first chooser or profile creation.
+/// This is not a discovery result or authorization; the worker independently
+/// checks the link again before owning a socket.
+pub(super) fn validate_initial_link() -> Result<(), ChooseFailure> {
+    Link::current()
+        .map(|_| ())
+        .map_err(|_| ChooseFailure::NoSupportedLink)
+}
+
+fn selection_deadline(
+    evidence: io::Result<()>,
+    expired: ChooseFailure,
+) -> Result<(), ChooseFailure> {
+    evidence.map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            expired
+        } else {
+            ChooseFailure::Stopped
+        }
+    })
+}
+
 pub(super) fn choose_and_connect(
     active: &AtomicBool,
     awake: &AwakeEpoch,
     choice: &Receiver<usize>,
     mut show: impl FnMut(Vec<(usize, String)>) -> io::Result<()>,
-) -> io::Result<(TcpStream, SelectedReceiptRoute)> {
+) -> Result<(TcpStream, SelectedReceiptRoute), ChooseFailure> {
     let end = Instant::now() + WINDOW;
-    live(active, awake, end)?;
-    let link = Link::current()?;
-    live(active, awake, end)?;
-    let socket = link.listener()?;
+    let before_choice =
+        || selection_deadline(live(active, awake, end), ChooseFailure::ReceiverNotSelected);
+    before_choice()?;
+    let link = Link::current().map_err(|_| ChooseFailure::NoSupportedLink)?;
+    before_choice()?;
+    let socket = link
+        .listener()
+        .map_err(|_| ChooseFailure::DiscoveryUnavailable)?;
     let mut roster = Roster::default();
     let mut last = Vec::new();
     let mut count = 0;
     let selected = loop {
-        live(active, awake, end)?;
-        link.check()?;
-        if let Some(p) = packet(&socket, &link, &mut count)? {
-            roster.record(p, Instant::now())?;
+        before_choice()?;
+        link.check().map_err(|_| ChooseFailure::LinkChanged)?;
+        if let Some(p) =
+            packet(&socket, &link, &mut count).map_err(|_| ChooseFailure::DiscoveryUnavailable)?
+        {
+            roster
+                .record(p, Instant::now())
+                .map_err(|_| ChooseFailure::DiscoveryUnavailable)?;
         }
         roster.expire(Instant::now());
         let rows = roster.rows();
         if rows != last {
-            show(rows.clone())?;
+            show(rows.clone()).map_err(|_| ChooseFailure::Stopped)?;
             last = rows;
         }
         match choice.try_recv() {
-            Ok(id) => break roster.selected(id, Instant::now())?,
-            Err(TryRecvError::Disconnected) => return Err(refuse("Owner stopped.")),
+            Ok(id) => {
+                break roster
+                    .selected(id, Instant::now())
+                    .map_err(|_| ChooseFailure::ReceiverNotVerified)?
+            }
+            Err(TryRecvError::Disconnected) => return Err(ChooseFailure::Stopped),
             Err(TryRecvError::Empty) => {}
         }
     };
     drop(socket);
     let confirm_by = end.min(Instant::now() + FRESH);
-    live(active, awake, confirm_by)?;
-    let fresh = link.listener()?;
+    let after_choice = || {
+        selection_deadline(
+            live(active, awake, confirm_by),
+            ChooseFailure::ReceiverNotVerified,
+        )
+    };
+    after_choice()?;
+    let fresh = link
+        .listener()
+        .map_err(|_| ChooseFailure::DiscoveryUnavailable)?;
     loop {
-        live(active, awake, confirm_by)?;
-        link.check()?;
-        if let Some(p) = packet(&fresh, &link, &mut count)? {
-            if reconfirm(&selected, &p)? {
+        after_choice()?;
+        link.check().map_err(|_| ChooseFailure::LinkChanged)?;
+        if let Some(p) =
+            packet(&fresh, &link, &mut count).map_err(|_| ChooseFailure::DiscoveryUnavailable)?
+        {
+            if reconfirm(&selected, &p).map_err(|_| ChooseFailure::ReceiverNotVerified)? {
                 break;
             }
-            roster.record(p, Instant::now())?;
+            roster
+                .record(p, Instant::now())
+                .map_err(|_| ChooseFailure::ReceiverNotVerified)?;
         }
     }
-    live(active, awake, confirm_by)?;
-    link.check()?;
+    after_choice()?;
+    link.check().map_err(|_| ChooseFailure::LinkChanged)?;
     let route = DirectWifiRoute {
         interface: link.details.interface.clone(),
         source: link.details.source,
         peer: selected.peer,
     };
-    let conn = connect_selected(&route, active, link.index, awake)?;
-    live(active, awake, end)?;
-    link.check()?;
+    let to_peer = || selection_deadline(live(active, awake, end), ChooseFailure::PeerUnreachable);
+    let conn = match connect_selected(&route, active, link.index, awake) {
+        Ok(conn) => conn,
+        Err(_) => {
+            to_peer()?;
+            return Err(ChooseFailure::PeerUnreachable);
+        }
+    };
+    to_peer()?;
+    link.check().map_err(|_| ChooseFailure::LinkChanged)?;
     Ok((
         conn,
         SelectedReceiptRoute {
@@ -393,6 +471,47 @@ fn live(active: &AtomicBool, awake: &AwakeEpoch, end: Instant) -> io::Result<()>
 mod tests {
     use super::*;
     use opendrop_core::nearby::{AdvertisedRole, NearbyBeacon};
+
+    #[test]
+    fn local_send_unavailable_deadlines_preserve_stage_without_reinterpreting_cancel() {
+        for phase in [
+            ChooseFailure::ReceiverNotSelected,
+            ChooseFailure::ReceiverNotVerified,
+            ChooseFailure::PeerUnreachable,
+        ] {
+            let io_result = |kind| Err(io::Error::new(kind, "untrusted IP or platform detail"));
+            assert_eq!(
+                selection_deadline(io_result(io::ErrorKind::TimedOut), phase),
+                Err(phase)
+            );
+            assert_eq!(
+                selection_deadline(io_result(io::ErrorKind::Interrupted), phase),
+                Err(ChooseFailure::Stopped),
+            );
+            assert_eq!(selection_deadline(Ok(()), phase), Ok(()));
+            assert!(phase.message().ends_with("No file was sent."));
+            assert!(!phase.message().contains("untrusted"));
+        }
+        assert_ne!(
+            ChooseFailure::NoSupportedLink.message(),
+            ChooseFailure::ReceiverNotSelected.message()
+        );
+        assert_ne!(
+            ChooseFailure::ReceiverNotSelected.message(),
+            ChooseFailure::ReceiverNotVerified.message()
+        );
+        assert_ne!(
+            ChooseFailure::ReceiverNotVerified.message(),
+            ChooseFailure::PeerUnreachable.message()
+        );
+        assert!(ChooseFailure::NoSupportedLink
+            .message()
+            .contains("on this computer"));
+        assert!(ChooseFailure::ReceiverNotSelected
+            .message()
+            .contains("same private Wi-Fi"));
+    }
+
     fn link() -> Link {
         Link {
             details: LocalLink {

@@ -127,6 +127,18 @@ fn ensure_pick_is_current(awake: &AwakeEpoch) -> Result<(), &'static str> {
     }
 }
 
+fn after_local_link<T>(
+    check_owner: impl Fn() -> Result<(), &'static str>,
+    check_link: impl FnOnce() -> Result<(), discovery::ChooseFailure>,
+    choose_inputs: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    check_owner()?;
+    let local_link = check_link();
+    check_owner()?;
+    local_link.map_err(discovery::ChooseFailure::message)?;
+    choose_inputs()
+}
+
 fn pick_inputs(awake: &AwakeEpoch) -> Result<Input, &'static str> {
     ensure_pick_is_current(awake)?;
     let path = choose_path(false).ok_or("No file selected. Nothing was sent.")?;
@@ -170,13 +182,15 @@ fn worker(
     {
         return Outcome::Failed("Sharing window closed.");
     }
-    let (socket, receipt_route) = match discovery::choose_and_connect(active, awake, &choice, |rows| {
-        queue.send(Event::Peers(rows)).map_err(|_| std::io::Error::other("owner stopped"))
-    }) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Outcome::Failed("Receiver timed out. Check that it is advertising on the same private Wi-Fi. Nothing was sent."),
-        Err(_) => return Outcome::Failed("Could not reach the chosen receiver on one supported private Wi-Fi link. It may have changed, or local discovery may be blocked. Nothing was sent."),
-    };
+    let (socket, receipt_route) =
+        match discovery::choose_and_connect(active, awake, &choice, |rows| {
+            queue
+                .send(Event::Peers(rows))
+                .map_err(|_| std::io::Error::other("owner stopped"))
+        }) {
+            Ok(s) => s,
+            Err(failure) => return Outcome::Failed(failure.message()),
+        };
     let Ok(pair) = guest.connect(socket) else {
         return Outcome::Failed("Secure connection could not be established. Nothing was sent.");
     };
@@ -312,7 +326,11 @@ pub(super) fn run() -> Result<(), &'static str> {
         }
         thread::sleep(UI_EVENT_POLL);
     }
-    let (guest, owner, file, name) = match pick_inputs(&awake) {
+    let (guest, owner, file, name) = match after_local_link(
+        || ensure_pick_is_current(&awake),
+        discovery::validate_initial_link,
+        || pick_inputs(&awake),
+    ) {
         Ok(i) => i,
         Err(message) => {
             keep_result(&qt, message);
@@ -407,6 +425,79 @@ pub(super) fn run() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn local_send_unavailable_never_enters_file_or_profile_chooser() {
+        let checked = Cell::new(0);
+        let result: Result<(), _> = after_local_link(
+            || {
+                checked.set(checked.get() + 1);
+                Ok(())
+            },
+            || Err(discovery::ChooseFailure::NoSupportedLink),
+            || panic!("must not choose a file or create a private profile without usable link"),
+        );
+        assert_eq!(
+            result,
+            Err(discovery::ChooseFailure::NoSupportedLink.message())
+        );
+        assert_eq!(checked.get(), 2);
+    }
+
+    #[test]
+    fn local_send_unavailable_does_not_inspect_route_after_owner_loss() {
+        let result: Result<(), _> = after_local_link(
+            || Err("original owner stopped"),
+            || panic!("must not check the route without the original owner"),
+            || panic!("must not continue after owner loss"),
+        );
+        assert_eq!(result, Err("original owner stopped"));
+    }
+
+    #[test]
+    fn local_send_unavailable_does_not_enter_chooser_after_owner_changes_during_link_check() {
+        let current = Cell::new(true);
+        let result: Result<(), _> = after_local_link(
+            || current.get().then_some(()).ok_or("original owner stopped"),
+            || {
+                current.set(false);
+                Ok(())
+            },
+            || panic!("matching link alone cannot permit the next stage"),
+        );
+        assert_eq!(result, Err("original owner stopped"));
+    }
+
+    #[test]
+    fn local_send_unavailable_reports_owner_loss_even_if_link_check_also_failed() {
+        let current = Cell::new(true);
+        let result: Result<(), _> = after_local_link(
+            || current.get().then_some(()).ok_or("original owner stopped"),
+            || {
+                current.set(false);
+                Err(discovery::ChooseFailure::NoSupportedLink)
+            },
+            || panic!("failed link and owner loss cannot continue"),
+        );
+        assert_eq!(result, Err("original owner stopped"));
+    }
+
+    #[test]
+    fn local_send_unavailable_setup_failure_does_not_reopen_chooser() {
+        let times = Cell::new(0);
+        let result = after_local_link(
+            || Ok(()),
+            || Ok(()),
+            || {
+                times.set(times.get() + 1);
+                Err::<(), _>("No file selected")
+            },
+        );
+        assert_eq!(result, Err("No file selected"));
+        assert_eq!(times.get(), 1);
+    }
+
     #[test]
     fn receipt_signal_is_explicit_local_and_not_reusable() {
         for (expired, live, forwarded) in [
