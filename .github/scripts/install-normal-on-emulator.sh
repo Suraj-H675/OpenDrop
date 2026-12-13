@@ -23,18 +23,45 @@ before="$(packages)"
 ! grep -Fxq "package:$pkg" <<< "$before" || { echo 'Package already installed' >&2; exit 1; }
 ! grep -Fxq "package:$pkg.test" <<< "$before" || { echo 'Test app already installed' >&2; exit 1; }
 "${device[@]}" install -R "$apk"
-installed="$(packages)"
-grep -Fxq "package:$pkg" <<< "$installed"
-verify_installed_apk() {
-  local package="$1" expected="$2" path digest
-  path="$("${device[@]}" shell pm path "$package" | tr -d '\r')"
-  [[ "$path" == package:/data/app/*/base.apk && "$path" != *$'\n'* ]]
-  digest="$("${device[@]}" exec-out cat "${path#package:}" | sha256sum | cut -d' ' -f1)"
-  [[ "$digest" == "$expected" ]]
+report_apk_verification_failure() {
+  # Report which guard failed, not the device's path, inventory or digest.
+  printf 'S1E_ANDROID_HOSTED_APK_FAIL:%s:%s\n' "$1" "$2" >&2
 }
-verify_installed_apk "$pkg" "$local_hash"
+if ! installed="$(packages 2>/dev/null)"; then
+  report_apk_verification_failure normal package-list-command
+  exit 1
+fi
+if ! grep -Fxq "package:$pkg" <<< "$installed"; then
+  report_apk_verification_failure normal package-not-listed
+  exit 1
+fi
+verify_installed_apk() {
+  local kind="$1" package="$2" expected="$3" path digest
+  if ! path="$("${device[@]}" shell pm path "$package" 2>/dev/null | tr -d '\r')"; then
+    report_apk_verification_failure "$kind" base-path-command
+    return 1
+  fi
+  if [[ -z "$path" ]]; then
+    report_apk_verification_failure "$kind" base-path-empty
+    return 1
+  fi
+  if [[ "$path" == *$'\n'* || "$path" != package:/data/app/*/base.apk ]]; then
+    report_apk_verification_failure "$kind" base-path-shape
+    return 1
+  fi
+  if ! digest="$("${device[@]}" exec-out cat "${path#package:}" 2>/dev/null | sha256sum | cut -d' ' -f1)"; then
+    report_apk_verification_failure "$kind" base-readback-command
+    return 1
+  fi
+  if [[ "$digest" != "$expected" ]]; then
+    report_apk_verification_failure "$kind" base-readback-mismatch
+    return 1
+  fi
+  printf 'S1E_ANDROID_HOSTED_APK_VERIFIED:%s\n' "$kind"
+}
+verify_installed_apk normal "$pkg" "$local_hash"
 "${device[@]}" install -R -t "$testapk"
-verify_installed_apk "$pkg.test" "$INSPECTED_TEST_APK_SHA256"
+verify_installed_apk instrumentation "$pkg.test" "$INSPECTED_TEST_APK_SHA256"
 run_storage_phase() {
   local phase="$1" result capability
   result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase "$phase" \
