@@ -65,6 +65,43 @@ jobs:
           cmake --build "$RUNNER_TEMP/outgoing-qt" --target opendrop-qt-outgoing-choice-test
           ctest --test-dir "$RUNNER_TEMP/outgoing-qt" -R '^outgoing_owner_selection$' \
             --output-on-failure --no-tests=error
+      - name: Verify inert guest discovery revocation and generation ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          require_exact_passes() {
+            local report="$1" name expected
+            shift
+            expected="$#"
+            if [[ "$(grep -Ec '^test [^ ]+ \.\.\. ' "$report")" != "$expected" ||
+                  "$(grep -c '^test result:' "$report")" != 1 ]] ||
+               ! grep -Eq "^test result: ok\. $expected passed; 0 failed; 0 ignored; 0 measured;" "$report"; then
+              echo 'Unexpected test count or result for inert guest discovery regressions.' >&2
+              return 1
+            fi
+            for name in "$@"; do
+              if [[ "$(grep -Fxc "test $name ... ok" "$report")" != 1 ]]; then
+                printf 'Expected exactly one passing inert guest discovery test: %s\n' "$name" >&2
+                return 1
+              fi
+            done
+          }
+
+          core=(
+            guest::tests::discovery_generation_is_terminal_across_revoke_and_reopen
+            guest::tests::discovery_expiry_does_not_shorten_an_admitted_guests_existing_permit
+          )
+          core_report="$RUNNER_TEMP/guest-discovery-generation-tests.txt"
+          cargo test --frozen -p opendrop-core --features linux-qt-consent --lib -- \
+            --exact "${core[@]}" --color never --format pretty --test-threads=1 | tee "$core_report"
+          require_exact_passes "$core_report" "${core[@]}"
+
+          receiver=runtime::nearby_lan::tests::discovery_revocation_fails_gate_without_stopping_receiver_window
+          receiver_report="$RUNNER_TEMP/guest-discovery-stop-test.txt"
+          cargo test --frozen -p opendrop-linux-receiver --bin opendrop-linux-receiver -- \
+            --exact "$receiver" --color never --format pretty --test-threads=1 | tee "$receiver_report"
+          require_exact_passes "$receiver_report" "$receiver"
       - name: Install the production receiver into an empty prefix and exercise its help
         shell: bash
         run: |
