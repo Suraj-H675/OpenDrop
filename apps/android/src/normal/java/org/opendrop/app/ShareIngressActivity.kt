@@ -28,11 +28,13 @@ class ShareIngressActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var send: Button
     private lateinit var recover: Button
+    private lateinit var searchAgain: Button
     private lateinit var recoveryNotice: TextView
     private val recipientChoices = RecipientChoiceOwner<AlertDialog> { it.dismiss() }
     private val recoveryQuery = RecoveryQueryPermit()
     private var resumedForInput = false
     private var discovery: NearbyLocalDiscovery? = null
+    private var nearbyRetryAvailable = false
     private val nearby = NearbyRecipients()
     private val nearbyHandler = Handler(Looper.getMainLooper())
     private val nearbyPresence = NearbyPresenceTicker(
@@ -85,6 +87,13 @@ class ShareIngressActivity : Activity() {
         }
         column.addView(send)
         column.addView(recover)
+        searchAgain = Button(this).apply {
+            text = "Search again"
+            visibility = View.GONE
+            isEnabled = false
+            setOnClickListener { retryNearbySearch() }
+        }
+        column.addView(searchAgain)
         recoveryNotice = TextView(this).apply {
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -128,7 +137,27 @@ class ShareIngressActivity : Activity() {
         startDiscovery()
     }
 
+    private fun renderNearbyRetry() {
+        searchAgain.visibility = if (foreground && nearbyRetryAvailable && !sending) View.VISIBLE else View.GONE
+        searchAgain.isEnabled = searchAgain.visibility == View.VISIBLE && canChooseRecipient()
+    }
+
+    private fun setNearbyRetry(available: Boolean) {
+        nearbyRetryAvailable = available
+        renderNearbyRetry()
+    }
+
+    private fun retryNearbySearch() {
+        if (!foreground || !canChooseRecipient() || !nearbyRetryAvailable || discovery != null) return
+        setNearbyRetry(false)
+        // Old route and receipt chooser clicks may already be queued. No old
+        // selection grants consent or authority to a newly discovered route.
+        invalidateRecipientInput()
+        startDiscovery()
+    }
+
     private fun stopDiscovery() {
+        setNearbyRetry(false)
         nearbyPresence.stop()
         nearby.stop() // retire even already-queued worker callbacks before closing the socket
         discovery?.close()
@@ -137,12 +166,14 @@ class ShareIngressActivity : Activity() {
 
     private fun startDiscovery() {
         if (!foreground || discovery != null || sending || isFinishing || isDestroyed) return
+        setNearbyRetry(false)
         val scan = nearby.start()
         nearbyPresence.start(scan)
         fun unavailable(message: String) = runOnUiThread {
             if (nearby.isCurrent(scan)) {
                 stopDiscovery()
                 updateStatus(message)
+                setNearbyRetry(true)
             }
         }
         val next = NearbyLocalDiscovery(this, { candidate, lan, receivedAt ->
@@ -199,12 +230,14 @@ class ShareIngressActivity : Activity() {
         super.onResume()
         resumedForInput = true
         nearbyPresence.resume()
+        renderNearbyRetry()
     }
 
     override fun onPause() {
         bridge?.retireSas()
         resumedForInput = false
         invalidateRecipientInput()
+        renderNearbyRetry()
         super.onPause()
     }
 
