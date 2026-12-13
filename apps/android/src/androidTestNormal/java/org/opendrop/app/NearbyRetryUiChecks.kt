@@ -96,12 +96,23 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
                 val first = atStep("first-session") {
                     sessions.single().also { check(it.starts == 1 && it.closes == 0) }
                 }
+                // Seed the result through the actual policy and render path; there is
+                // no receipt sent/recovered and no send worker or bridge in this test.
+                val confirmed = "The receiver confirmed delivery."
+                val changed = "Synthetic local network changed."
+                val finding = "Finding nearby OpenDrop devices. Unverified names cannot establish trust."
+                fun visible(text: String): Boolean = views(root).filterIsInstance<TextView>()
+                    .any { it.visibility == View.VISIBLE && it.text.toString() == text }
+                atStep("existing-confirmed-result") {
+                    seedConfirmedResult(activity)
+                    check(visible(confirmed))
+                }
                 atStep("show-retry") {
                     first.loseLink()
                     check(first.closes == 1 && sessions.size == 1)
                     check(button.visibility == View.VISIBLE && button.isEnabled)
-                    check(views(root).filterIsInstance<TextView>()
-                        .any { it.text.toString() == "Synthetic local network changed." })
+                    check(visible(confirmed) && visible(changed))
+                    check(!visible(finding))
                 }
 
                 val replacement = atStep("restart-on-tap") {
@@ -109,6 +120,8 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
                     val next = checkNotNull(sessions.getOrNull(1))
                     check(sessions.size == 2 && next !== first && next.starts == 1 && next.closes == 0)
                     check(button.visibility == View.GONE && !button.isEnabled)
+                    check(visible(confirmed) && visible(finding))
+                    check(!visible(changed))
                     next
                 }
 
@@ -118,6 +131,7 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
                     button.performClick()
                     check(sessions.size == 2 && replacement.closes == 0)
                     check(button.visibility == View.GONE && !button.isEnabled)
+                    check(visible(confirmed) && visible(finding) && !visible(changed))
                 }
             }
         } catch (failure: Throwable) {
@@ -132,6 +146,19 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
                 check(sessions.size == 2 && sessions.all { it.starts == 1 && it.closes == 1 })
             }
         }
+    }
+
+    private fun seedConfirmedResult(activity: ShareIngressActivity) {
+        checkMain()
+        val policy = activityType.getDeclaredField("nearbyStatus").apply {
+            check(type == NearbyStatusPolicy::class.java)
+            check(java.lang.reflect.Modifier.isPrivate(modifiers))
+            isAccessible = true
+        }.get(activity) as NearbyStatusPolicy
+        val owner = policy.resetForOwnerAttempt()
+        check(!policy.recordResult(owner, GuestReceiptResult.Confirmed("0".repeat(32), false, true), 1, 1))
+        policy.retire(owner)
+        activityType.getDeclaredMethod("renderStatus").also { it.isAccessible = true }.invoke(activity)
     }
 
     private fun finishAndAwaitDestruction(activity: ShareIngressActivity) {

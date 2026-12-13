@@ -26,6 +26,7 @@ class ShareIngressActivity : Activity() {
     @Volatile private var sending = false
     @Volatile private var foreground = false
     private lateinit var status: TextView
+    private lateinit var discoveryStatus: TextView
     private lateinit var send: Button
     private lateinit var recover: Button
     private lateinit var searchAgain: Button
@@ -44,9 +45,9 @@ class ShareIngressActivity : Activity() {
     private val nearbyHandler = Handler(Looper.getMainLooper())
     private val nearbyPresence = NearbyPresenceTicker(
         nearby, SystemClock::elapsedRealtime, nearbyHandler::postDelayed, nearbyHandler::removeCallbacks,
-        { updateStatus("Finding nearby OpenDrop devices. Unverified names cannot establish trust.") },
+        { updateDiscoveryStatus("Finding nearby OpenDrop devices. Unverified names cannot establish trust.") },
     ) { count ->
-        updateStatus(if (count == 0) "No nearby receiver seen recently. Keep OpenDrop open on the receiving device."
+        updateDiscoveryStatus(if (count == 0) "No nearby receiver seen recently. Keep OpenDrop open on the receiving device."
         else "$count nearby candidate(s). Choose a recipient, then compare the ten-digit code on both devices.")
     }
     private var sources: List<SharedFile> = emptyList()
@@ -111,10 +112,16 @@ class ShareIngressActivity : Activity() {
             }
         })
         status = TextView(this).apply {
-            text = "Finding nearby OpenDrop devices. Unverified names cannot establish trust."
+            visibility = View.GONE
+            textSize = 15f
+        }
+        discoveryStatus = TextView(this).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             textSize = 15f
         }
         column.addView(status)
+        column.addView(discoveryStatus)
         setContentView(ScrollView(this).apply { addView(column) })
     }
 
@@ -122,11 +129,24 @@ class ShareIngressActivity : Activity() {
         if (nearbyStatus.accept(message, terminal)) renderStatus()
     }
 
+    private fun updateDiscoveryStatus(message: String) {
+        nearbyStatus.setDiscovery(message)
+        renderStatus()
+    }
+
     private fun renderStatus() {
         runOnUiThread {
-            // Read the current monotonic policy, not a queued stale message.
-            if (!isDestroyed) status.text = nearbyStatus.current()
+            // Read the current policy, not queued stale text from either lane.
+            if (!isDestroyed) {
+                showStatus(status, nearbyStatus.current())
+                showStatus(discoveryStatus, nearbyStatus.currentDiscovery())
+            }
         }
+    }
+
+    private fun showStatus(view: TextView, message: String) {
+        view.text = message
+        view.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun cancelTransfer() {
@@ -167,6 +187,7 @@ class ShareIngressActivity : Activity() {
         nearby.stop() // retire even already-queued worker callbacks before closing the socket
         discovery?.close()
         discovery = null
+        updateDiscoveryStatus("")
     }
 
     private fun startDiscovery() {
@@ -177,7 +198,7 @@ class ShareIngressActivity : Activity() {
         fun unavailable(message: String) = runOnUiThread {
             if (nearby.isCurrent(scan)) {
                 stopDiscovery()
-                updateStatus(message)
+                updateDiscoveryStatus(message)
                 setNearbyRetry(true)
             }
         }

@@ -43,6 +43,7 @@ internal fun classifyBeaconException(bound: Boolean): NearbyDiagnostic =
 internal class NearbyStatusPolicy {
     private var last = ""
     private var terminal = false
+    private var discovery = ""
 
     private var owner: Any? = null
     private var stopping = false
@@ -74,6 +75,13 @@ internal class NearbyStatusPolicy {
 
     @Synchronized fun acceptForOwner(token: Any, message: String, terminalEvent: Boolean): Boolean =
         token === owner && accept(message, terminalEvent)
+
+    /** Discovery can restart without a new transfer or permission to replace its result. */
+    @Synchronized fun setDiscovery(message: String) {
+        discovery = message
+    }
+
+    @Synchronized fun currentDiscovery(): String = discovery
 
     @Synchronized fun requestStop(): Boolean {
         if (owner == null || nativeFinal || stopping) return false
