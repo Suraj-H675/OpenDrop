@@ -35,33 +35,76 @@ if ! grep -Fxq "package:$pkg" <<< "$installed"; then
   report_apk_verification_failure normal package-not-listed
   exit 1
 fi
-verify_installed_apk() {
-  local kind="$1" package="$2" expected="$3" path digest
-  if ! path="$("${device[@]}" shell pm path "$package" 2>/dev/null | tr -d '\r')"; then
+verify_installed_apk() (
+  local kind="$1" package="$2" expected="$3" input="$4"
+  local scratch features path digest expected_size actual_size
+  local -a paths=()
+  # API 35 AOSP uses /data/app/~~<token>/<package>-<token>/base.apk.
+  # Only URL-safe path characters and the exactly expected package can reach cat.
+  local path_pattern='^package:/data/app/~~[A-Za-z0-9_-]+={0,2}/([A-Za-z0-9_.]+)-[A-Za-z0-9_-]+={0,2}/base\.apk$'
+  if ! scratch="$(mktemp -d -- "${RUNNER_TEMP:?Missing runner temp}/opendrop-apk.XXXXXXXX" 2>/dev/null)"; then
+    report_apk_verification_failure "$kind" base-verifier-scratch
+    return 1
+  fi
+  cleanup_readback() {
+    rm -f -- "$scratch/metadata" "$scratch/stderr" "$scratch/bytes" &&
+      rmdir -- "$scratch"
+  }
+  trap 'cleanup_readback >/dev/null 2>&1' EXIT
+
+  # exec-out can return a stream without a remote exit code. Require the
+  # negotiated shell_v2 feature and do not allow the legacy raw fallback.
+  if ! features="$("${device[@]}" features 2>"$scratch/stderr")" ||
+     [[ -s "$scratch/stderr" ]] || ! grep -Fxq shell_v2 <<< "$features"; then
+    report_apk_verification_failure "$kind" base-shell-v2-unavailable
+    return 1
+  fi
+  if ! "${device[@]}" shell -n -T pm path "$package" >"$scratch/metadata" 2>"$scratch/stderr" ||
+     [[ -s "$scratch/stderr" ]]; then
     report_apk_verification_failure "$kind" base-path-command
     return 1
   fi
-  if [[ -z "$path" ]]; then
+  mapfile -t paths < "$scratch/metadata"
+  if [[ ${#paths[@]} == 0 ]]; then
     report_apk_verification_failure "$kind" base-path-empty
     return 1
   fi
-  if [[ "$path" == *$'\n'* || "$path" != package:/data/app/*/base.apk ]]; then
+  path="${paths[0]}"
+  if [[ ${#paths[@]} != 1 || ! "$path" =~ $path_pattern || "${BASH_REMATCH[1]}" != "$package" ]] ||
+     ! printf '%s\n' "$path" | cmp -s - "$scratch/metadata"; then
     report_apk_verification_failure "$kind" base-path-shape
     return 1
   fi
-  if ! digest="$("${device[@]}" exec-out cat "${path#package:}" 2>/dev/null | sha256sum | cut -d' ' -f1)"; then
+  if ! expected_size="$(stat -c %s -- "$input" 2>/dev/null)" || [[ ! "$expected_size" =~ ^[1-9][0-9]*$ ]]; then
+    report_apk_verification_failure "$kind" base-input-size
+    return 1
+  fi
+  if ! timeout --kill-after=5s 90s "${device[@]}" shell -n -T "cat '${path#package:}'"       >"$scratch/bytes" 2>"$scratch/stderr"; then
     report_apk_verification_failure "$kind" base-readback-command
     return 1
   fi
-  if [[ "$digest" != "$expected" ]]; then
+  if [[ -s "$scratch/stderr" ]]; then
+    report_apk_verification_failure "$kind" base-readback-stderr
+    return 1
+  fi
+  if ! actual_size="$(stat -c %s -- "$scratch/bytes" 2>/dev/null)" || [[ "$actual_size" != "$expected_size" ]]; then
+    report_apk_verification_failure "$kind" base-readback-size
+    return 1
+  fi
+  if ! digest="$(sha256sum < "$scratch/bytes" | cut -d' ' -f1)" || [[ "$digest" != "$expected" ]]; then
     report_apk_verification_failure "$kind" base-readback-mismatch
     return 1
   fi
+  if ! cleanup_readback >/dev/null 2>&1; then
+    report_apk_verification_failure "$kind" base-verifier-cleanup
+    return 1
+  fi
+  trap - EXIT
   printf 'S1E_ANDROID_HOSTED_APK_VERIFIED:%s\n' "$kind"
-}
-verify_installed_apk normal "$pkg" "$local_hash"
+)
+verify_installed_apk normal "$pkg" "$local_hash" "$apk"
 "${device[@]}" install -R -t "$testapk"
-verify_installed_apk instrumentation "$pkg.test" "$INSPECTED_TEST_APK_SHA256"
+verify_installed_apk instrumentation "$pkg.test" "$INSPECTED_TEST_APK_SHA256" "$testapk"
 run_storage_phase() {
   local phase="$1" result capability
   result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -e phase "$phase" \
