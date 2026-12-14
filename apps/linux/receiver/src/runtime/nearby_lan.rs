@@ -32,6 +32,10 @@ pub(super) use diagnostics::safe_ui_diagnostic;
 use diagnostics::DIAGNOSTIC_COUNT_LIMIT;
 use diagnostics::{diagnostic_error, NearbyCounts, NearbyFailure, Observation};
 
+pub(super) fn discovery_window_notice() -> String {
+    diagnostics::owner_discovery_notice(SESSION_DISCOVERY_DEADLINE)
+}
+
 impl NearbyCounts {
     fn consider(
         &mut self,

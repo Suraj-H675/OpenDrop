@@ -2,6 +2,16 @@
 //! decide whether any connection, trust decision or transfer may proceed.
 use std::io;
 use std::net::Ipv4Addr;
+use std::time::Duration;
+
+/// Permission opened, not an assertion that a listener is bound or a phone
+/// can already reach it. Derive the stated search budget from the runtime.
+pub(super) fn owner_discovery_notice(search_limit: Duration) -> String {
+    format!(
+        "Guest requests allowed. Nearby mode looks for one connection for up to {} seconds. Every file needs approval.",
+        search_limit.as_secs()
+    )
+}
 
 // All counters saturate: untrusted UDP cannot create unbounded logs or UI.
 pub const DIAGNOSTIC_COUNT_LIMIT: u16 = 64;
@@ -141,6 +151,15 @@ pub fn safe_ui_diagnostic(error: &io::Error) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearby_notice_uses_the_search_budget_without_claiming_a_listener() {
+        assert_eq!(
+            owner_discovery_notice(Duration::from_secs(120)),
+            "Guest requests allowed. Nearby mode looks for one connection for up to 120 seconds. Every file needs approval."
+        );
+        assert!(owner_discovery_notice(Duration::from_secs(35)).contains("up to 35 seconds"));
+    }
 
     #[test]
     fn saturated_local_traffic_does_not_mask_remote_evidence_or_owner_stop() {

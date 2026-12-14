@@ -517,8 +517,9 @@ pub fn run() -> Result<(), &'static str> {
     let (events_tx, events_rx) = mpsc::sync_channel::<UiEvent>(4);
     let worker_live = running.clone();
     let worker_guest = guest.clone();
+    let nearby_mode = settings.nearby;
     let worker = thread::spawn(
-        move || match (listener, settings.reverse, settings.nearby) {
+        move || match (listener, settings.reverse, nearby_mode) {
             (Some(listener), None, false) => accept_single_peer(
                 listener,
                 config,
@@ -571,9 +572,13 @@ pub fn run() -> Result<(), &'static str> {
                 }
                 let visible = !admission.remaining_visibility().is_zero();
                 if visible && !was_guest_visible {
-                    display(
-                        b"Guest requests visible for ten minutes. Every file needs approval.\0",
-                    );
+                    if nearby_mode {
+                        display_nearby_diagnostic(&nearby_lan::discovery_window_notice());
+                    } else {
+                        display(
+                            b"Guest requests visible for ten minutes. Every file needs approval.\0",
+                        );
+                    }
                 } else if !visible && was_guest_visible {
                     display(b"Guest visibility ended. New guest requests are blocked.\0");
                 }
