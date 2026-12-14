@@ -6,7 +6,7 @@ use std::time::Duration;
 
 /// Permission opened, not an assertion that a listener is bound or a phone
 /// can already reach it. Derive the stated search budget from the runtime.
-pub(super) fn owner_discovery_notice(search_limit: Duration) -> String {
+pub(crate) fn owner_discovery_notice(search_limit: Duration) -> String {
     format!(
         "Guest requests allowed. Nearby mode looks for one connection for up to {} seconds. Every file needs approval.",
         search_limit.as_secs()
