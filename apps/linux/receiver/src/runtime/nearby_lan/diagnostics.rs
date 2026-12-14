@@ -73,6 +73,7 @@ impl NearbyCounts {
 pub enum NearbyFailure {
     NoPrivateLink,
     TcpListenerBind,
+    TcpAcceptDescriptorLimit,
     UdpSocketBind,
     UdpDeviceBind,
     UdpSend,
@@ -92,6 +93,9 @@ impl NearbyFailure {
         match self {
             Self::NoPrivateLink => "No unique permitted physical private link",
             Self::TcpListenerBind => "TCP receiver socket bind failed",
+            Self::TcpAcceptDescriptorLimit => {
+                "Local TCP receiver could not accept a connection (no file descriptors available)"
+            }
             Self::UdpSocketBind => "UDP discovery socket bind failed",
             Self::UdpDeviceBind => "UDP Wi-Fi device binding failed",
             Self::UdpSend => "UDP discovery announcement send failed",

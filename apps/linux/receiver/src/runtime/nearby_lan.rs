@@ -277,6 +277,29 @@ fn require_discovery_live(live: &dyn Fn() -> bool, stats: NearbyCounts) -> io::R
     ))
 }
 
+/// Descriptor exhaustion is local to this receiver, not evidence about a
+/// peer or its route. Do not keep announcing a receiver that cannot accept.
+fn check_tcp_accept<T>(
+    result: io::Result<T>,
+    live: &dyn Fn() -> bool,
+    stats: NearbyCounts,
+) -> io::Result<Option<T>> {
+    match result {
+        Ok(accepted) => Ok(Some(accepted)),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            require_discovery_live(live, stats)?;
+            Err(diagnostic_error(
+                NearbyFailure::TcpAcceptDescriptorLimit,
+                stats,
+                error.kind(),
+            ))
+        }
+        // Preserve previously tolerated empty polls, interrupts, aborted
+        // peers, pending network errors and all other unknown accept errors.
+        Err(_) => Ok(None),
+    }
+}
+
 fn wait_on_link(
     running: &AtomicBool,
     live: &dyn Fn() -> bool,
@@ -331,7 +354,7 @@ fn wait_on_link(
             next_announcement = Instant::now() + BEACON_INTERVAL;
         }
         require_discovery_live(live, stats)?;
-        if let Ok((socket, source)) = tcp.accept() {
+        if let Some((socket, source)) = check_tcp_accept(tcp.accept(), live, stats)? {
             if let SocketAddr::V4(v4) = source {
                 let candidate =
                     NearbyCandidate::from_packet(&beacon, *v4.ip(), link.source, link.prefix);
@@ -548,6 +571,67 @@ mod tests {
         assert!(!safe.contains("192.168"));
         assert!(!safe.contains("portable-wifi"));
         assert!(safe_ui_diagnostic(&io::Error::other("peer 192.168.44.1")).is_none());
+    }
+
+    #[test]
+    fn descriptor_exhaustion_is_a_local_accept_failure() {
+        let stats = NearbyCounts::default();
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            let original = io::Error::from_raw_os_error(errno);
+            let original_kind = original.kind();
+            let error = check_tcp_accept::<()>(Err(original), &|| true, stats).unwrap_err();
+            assert_eq!(error.kind(), original_kind);
+            assert_eq!(
+                safe_ui_diagnostic(&error).as_deref(),
+                Some("Nearby: Local TCP receiver could not accept a connection (no file descriptors available) (UDP seen 0, rejected 0, wrong role 0, candidates 0, TCP attempts 0, local-source 0)."),
+            );
+        }
+    }
+
+    #[test]
+    fn revocation_still_wins_over_accept_descriptor_exhaustion() {
+        let error = check_tcp_accept::<()>(
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            &|| false,
+            NearbyCounts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(safe_ui_diagnostic(&error)
+            .unwrap()
+            .contains("Discovery cancelled by foreground owner"));
+    }
+
+    #[test]
+    fn accept_preserves_success_and_existing_tolerated_errors() {
+        let stats = NearbyCounts::default();
+        assert_eq!(check_tcp_accept(Ok(7), &|| true, stats).unwrap(), Some(7));
+        // Linux may surface pending new-socket errors through accept itself.
+        for errno in [
+            libc::EAGAIN,
+            libc::EINTR,
+            libc::ECONNABORTED,
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+        ] {
+            assert_eq!(
+                check_tcp_accept::<()>(Err(io::Error::from_raw_os_error(errno)), &|| true, stats)
+                    .unwrap(),
+                None,
+            );
+        }
+        assert_eq!(
+            check_tcp_accept::<()>(Err(io::Error::other("untyped EMFILE")), &|| true, stats)
+                .unwrap(),
+            None,
+        );
     }
 
     #[test]
