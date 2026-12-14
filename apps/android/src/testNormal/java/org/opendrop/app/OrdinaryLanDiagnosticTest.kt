@@ -1,6 +1,8 @@
 package org.opendrop.app
 
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +23,7 @@ class OrdinaryLanDiagnosticTest {
     @Test fun ordinaryConnectFailureAndTimeoutAreDistinctAndPreserveTheCause() {
         val cases = listOf(
             IOException("private fake address") to NearbyDiagnostic.LanConnectFailed,
+            NoRouteToHostException("private fake address") to NearbyDiagnostic.LanConnectUnreachable,
             SocketTimeoutException("private fake address") to NearbyDiagnostic.LanConnectTimedOut,
         )
         for ((cause, expected) in cases) {
@@ -33,6 +36,45 @@ class OrdinaryLanDiagnosticTest {
             assertTrue(expected.terminalFailure)
             assertFalse(expected.label.contains("private fake address"))
         }
+    }
+
+    private class FakeNativeCause(val kind: OrdinaryLanConnectCause?) : Exception("private fake address")
+
+    @Test fun onlyTheDirectTypedPlatformCauseRefinesConnectException() {
+        val refused = FakeNativeCause(OrdinaryLanConnectCause.Refused)
+        val unreachable = FakeNativeCause(OrdinaryLanConnectCause.Unreachable)
+        fun connect(cause: Throwable? = null) =
+            ConnectException("private fake address: textual connection refused").apply { initCause(cause) }
+        val fixtures = listOf(
+            connect(refused) to NearbyDiagnostic.LanConnectRefused,
+            connect(unreachable) to NearbyDiagnostic.LanConnectUnreachable,
+            connect(FakeNativeCause(null)) to NearbyDiagnostic.LanConnectFailed,
+            connect() to NearbyDiagnostic.LanConnectFailed,
+            connect(IOException("wrapper", refused)) to NearbyDiagnostic.LanConnectFailed,
+            IOException("private fake address", refused) to NearbyDiagnostic.LanConnectFailed,
+        )
+        for ((failure, expected) in fixtures) {
+            val diagnostics = mutableListOf<NearbyDiagnostic>()
+            val actual = runCatching {
+                observeOrdinaryLanConnect({ diagnostics.add(it) }, { (it as? FakeNativeCause)?.kind }) {
+                    throw failure
+                }
+            }.exceptionOrNull()
+            assertSame(failure, actual)
+            assertEquals(listOf(expected), diagnostics)
+            assertTrue(expected.terminalFailure)
+            assertFalse(expected.label.contains("private fake address"))
+        }
+    }
+
+    @Test fun directCauseClassifierFailureKeepsGenericStatusAndOriginalError() {
+        val failure = ConnectException("private fake address").apply { initCause(FakeNativeCause(null)) }
+        val diagnostics = mutableListOf<NearbyDiagnostic>()
+        val actual = runCatching {
+            observeOrdinaryLanConnect({ diagnostics.add(it) }, { error("unavailable") }) { throw failure }
+        }.exceptionOrNull()
+        assertSame(failure, actual)
+        assertEquals(listOf(NearbyDiagnostic.LanConnectFailed), diagnostics)
     }
 
     @Test fun feedbackFailureCannotReplaceTheOriginalConnectionFailure() {
@@ -59,6 +101,8 @@ class OrdinaryLanDiagnosticTest {
             NearbyDiagnostic.LanSelectionChanged,
             NearbyDiagnostic.LanConnectTimedOut,
             NearbyDiagnostic.LanConnectFailed,
+            NearbyDiagnostic.LanConnectRefused,
+            NearbyDiagnostic.LanConnectUnreachable,
         )) {
             val status = NearbyStatusPolicy()
             val owner = status.resetForOwnerAttempt()

@@ -10,6 +10,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.view.WindowManager
 import android.widget.TextView
 import java.io.InputStream
@@ -137,6 +139,13 @@ class AndroidGuestBridge internal constructor(
         if (!cancelled.get()) report(code)
     }
 
+    private fun classifyDirectConnectCause(cause: Throwable): OrdinaryLanConnectCause? =
+        when ((cause as? ErrnoException)?.errno) {
+            OsConstants.ECONNREFUSED -> OrdinaryLanConnectCause.Refused
+            OsConstants.EHOSTUNREACH, OsConstants.ENETUNREACH -> OrdinaryLanConnectCause.Unreachable
+            else -> null
+        }
+
     fun openLanSocket(host: String, port: Int): Int {
         check(!cancelled.get()) { "Foreground sender was cancelled" }
         require(port in 1..65535)
@@ -187,7 +196,7 @@ class AndroidGuestBridge internal constructor(
                     activeSocket == null && activeListener == null)
                 connectingSocket = socket
             }
-            observeOrdinaryLanConnect(::reportLanFailure) {
+            observeOrdinaryLanConnect(::reportLanFailure, ::classifyDirectConnectCause) {
                 socket.connect(InetSocketAddress(peer, port), 8000)
             }
             check(!cancelled.get()) { "Foreground session was cancelled" }

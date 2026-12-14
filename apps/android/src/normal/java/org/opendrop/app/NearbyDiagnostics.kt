@@ -1,6 +1,8 @@
 package org.opendrop.app
 
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 
 /** Fixed, privacy-safe observations of actual nearby operations. No addresses,
@@ -12,6 +14,8 @@ enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = fa
     LanSelectionChanged("The selected device’s original local connection couldn’t be verified.", true),
     LanConnectTimedOut("Couldn’t connect to the nearby device in time. Check that it’s still receiving.", true),
     LanConnectFailed("Couldn’t connect to the nearby device. Check that it’s still receiving.", true),
+    LanConnectRefused("The connection was refused. Check that the nearby device is still receiving.", true),
+    LanConnectUnreachable("This phone couldn’t reach the nearby device on the selected local connection.", true),
     HotspotInterfaceSelected("One candidate local address found; checking listener"),
     HotspotInterfaceMissing("No eligible local address for the hotspot fallback", true),
     HotspotInterfaceAmbiguous("Hotspot fallback unavailable: local address or interface is ambiguous", true),
@@ -30,17 +34,33 @@ enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = fa
     PreNetworkFailed("Transfer preparation failed before hotspot listener selection", true),
 }
 
+internal enum class OrdinaryLanConnectCause { Refused, Unreachable }
+
 /** Report only connection failures from this exact blocking connect call.
  * Keep the original exception, cleanup, and attempt ownership at the caller. */
 internal inline fun observeOrdinaryLanConnect(
     reportFailure: (NearbyDiagnostic) -> Unit,
+    classifyDirectCause: (Throwable) -> OrdinaryLanConnectCause? = { null },
     connect: () -> Unit,
 ) {
     try {
         connect()
     } catch (failure: IOException) {
-        val reason = if (failure is SocketTimeoutException) NearbyDiagnostic.LanConnectTimedOut
-        else NearbyDiagnostic.LanConnectFailed
+        val reason = when (failure) {
+            is SocketTimeoutException -> NearbyDiagnostic.LanConnectTimedOut
+            is NoRouteToHostException -> NearbyDiagnostic.LanConnectUnreachable
+            // Android can wrap different native errors in the same ConnectException.
+            // Only its immediate typed cause can refine this otherwise generic result.
+            is ConnectException -> {
+                val directCause = runCatching { failure.cause?.let(classifyDirectCause) }.getOrNull()
+                when (directCause) {
+                    OrdinaryLanConnectCause.Refused -> NearbyDiagnostic.LanConnectRefused
+                    OrdinaryLanConnectCause.Unreachable -> NearbyDiagnostic.LanConnectUnreachable
+                    null -> NearbyDiagnostic.LanConnectFailed
+                }
+            }
+            else -> NearbyDiagnostic.LanConnectFailed
+        }
         runCatching { reportFailure(reason) }
         throw failure
     }
