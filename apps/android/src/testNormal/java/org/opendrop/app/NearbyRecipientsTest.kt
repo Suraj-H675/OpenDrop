@@ -64,6 +64,43 @@ class NearbyRecipientsTest {
         assertEquals(second, list.choices(101).single().lan)
     }
 
+    @Test fun ordinaryChooserAcceptsInteriorHostsAcrossSlash23Boundary() {
+        val wide = ObservedLan(55, ip(10, 40, 32, 21), 23)
+        val interior = listOf(ip(10, 40, 32, 255), ip(10, 40, 33, 0))
+        for ((index, peer) in interior.withIndex()) {
+            assertTrue(wide.permitsPeer(peer))
+            assertEquals(index + 1, list.observe(scan, advertised(peer), wide, 1, 1))
+        }
+        assertEquals(interior, list.choices(1).map { it.candidate.address })
+    }
+
+    @Test fun ordinaryChooserRejectsActualBoundarySelfAndUnrelatedAddresses() {
+        val narrow = ObservedLan(55, ip(10, 40, 32, 21), 25)
+        val invalid = listOf(
+            ip(10, 40, 32, 0), // network
+            ip(10, 40, 32, 127), // directed broadcast, not .255
+            ip(10, 40, 32, 21), // self
+            ip(10, 40, 32, 129), // different direct prefix
+            ip(192, 0, 2, 3), ip(127, 0, 0, 1), ip(169, 254, 1, 2),
+            ip(224, 0, 0, 1), ip(100, 64, 10, 2),
+        )
+        for (peer in invalid) {
+            assertFalse(narrow.permitsPeer(peer))
+            assertNull(list.observe(scan, advertised(peer), narrow, 1, 1))
+        }
+        assertTrue(list.choices(1).isEmpty())
+        assertFalse(narrow.copy(local = ip(10, 40, 32, 0)).permitsPeer(ip(10, 40, 32, 22)))
+        assertFalse(narrow.copy(local = ip(10, 40, 32, 127)).permitsPeer(ip(10, 40, 32, 22)))
+        assertFalse(narrow.copy(prefix = 31).permitsPeer(ip(10, 40, 32, 20)))
+    }
+
+    private fun advertised(address: Inet4Address) = NearbyLocalWire.Candidate(
+        address, NearbyLocalWire.transferPort, NearbyLocalWire.receiverListener,
+    )
+
+    private fun ip(a: Int, b: Int, c: Int, d: Int) =
+        InetAddress.getByAddress(byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte())) as Inet4Address
+
     @Test fun evictionDropsOldestObservationNotRefreshedSelectionOnEveryScan() {
         repeat(2) {
             val current = list.start()

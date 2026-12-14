@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.TextView
 import java.io.InputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -107,7 +108,7 @@ class AndroidGuestBridge internal constructor(
         sourceStream = null
     }
 
-    private fun privateIPv4(text: String): InetAddress {
+    private fun numericPrivateIPv4(text: String): Inet4Address {
         val pieces = text.split('.')
         require(pieces.size == 4 && pieces.all { it.isNotEmpty() && it.length <= 3
             && it.all(Char::isDigit) && (it.length == 1 || it[0] != '0') }) {
@@ -121,8 +122,15 @@ class AndroidGuestBridge internal constructor(
         val localOnly = bytes[0] == 10 ||
             (bytes[0] == 172 && bytes[1] in 16..31) ||
             (bytes[0] == 192 && bytes[1] == 168)
-        require(localOnly && bytes[3] in 1..254) { "Public, loopback and WAN routes prohibited" }
-        return InetAddress.getByAddress(bytes.map(Int::toByte).toByteArray())
+        require(localOnly) { "Public, loopback and WAN routes prohibited" }
+        return InetAddress.getByAddress(bytes.map(Int::toByte).toByteArray()) as Inet4Address
+    }
+
+    // Keep the original handset-hotspot and unselected endpoint guard.
+    private fun privateIPv4(text: String): InetAddress = numericPrivateIPv4(text).also { address ->
+        require((address.address[3].toInt() and 0xff) in 1..254) {
+            "Public, loopback and WAN routes prohibited"
+        }
     }
 
     private fun reportLanFailure(code: NearbyDiagnostic) {
@@ -132,7 +140,12 @@ class AndroidGuestBridge internal constructor(
     fun openLanSocket(host: String, port: Int): Int {
         check(!cancelled.get()) { "Foreground sender was cancelled" }
         require(port in 1..65535)
-        val peer = privateIPv4(host)
+        val peer = if (selectedLan == null) privateIPv4(host) else numericPrivateIPv4(host).also {
+            require(selectedLan.permitsPeer(it)) {
+                reportLanFailure(NearbyDiagnostic.LanRouteUnavailable)
+                "Peer is not an eligible host on the originally selected local link"
+            }
+        }
         val manager = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         // NetworkCapabilities + a real directly-connected route are required.
         // A network whose only private route is a VPN/default gateway cannot

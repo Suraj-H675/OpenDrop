@@ -6,6 +6,18 @@ import java.net.Inet4Address
 internal data class ObservedLan(val networkHandle: Long, val local: Inet4Address, val prefix: Int) {
     fun matches(handle: Long, address: java.net.InetAddress, bits: Int) =
         networkHandle == handle && local == address && prefix == bits
+
+    /** Ordinary selected LAN only. A final .0 or .255 is not a host boundary
+     * unless the prefix says so; this is eligibility, not peer authentication. */
+    fun permitsPeer(peer: Inet4Address): Boolean {
+        if (!NearbyLocalWire.sameLink(local, peer, prefix)) return false
+        val hostMask = (1 shl (32 - prefix)) - 1
+        fun isHost(address: Inet4Address): Boolean {
+            val bits = address.address.fold(0) { acc, byte -> (acc shl 8) or (byte.toInt() and 0xff) }
+            return (bits and hostMask) in 1 until hostMask
+        }
+        return isHost(local) && isHost(peer)
+    }
 }
 
 /** Main-thread list of routes, not identities. A selection lives only as long
@@ -40,7 +52,7 @@ internal class NearbyRecipients {
 
     fun observe(owner: Scan, candidate: NearbyLocalWire.Candidate, lan: ObservedLan, seen: Long, now: Long): Int? {
         if (!isCurrent(owner) || candidate.role != NearbyLocalWire.receiverListener ||
-            !fresh(seen, now)) return null
+            !fresh(seen, now) || !lan.permitsPeer(candidate.address)) return null
         expire(now)
         val existing = entries[candidate]
         if (existing == null || existing.choice.lan != lan) {
