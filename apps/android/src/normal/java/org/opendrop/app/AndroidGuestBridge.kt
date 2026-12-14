@@ -125,6 +125,10 @@ class AndroidGuestBridge internal constructor(
         return InetAddress.getByAddress(bytes.map(Int::toByte).toByteArray())
     }
 
+    private fun reportLanFailure(code: NearbyDiagnostic) {
+        if (!cancelled.get()) report(code)
+    }
+
     fun openLanSocket(host: String, port: Int): Int {
         check(!cancelled.get()) { "Foreground sender was cancelled" }
         require(port in 1..65535)
@@ -148,6 +152,7 @@ class AndroidGuestBridge internal constructor(
                 }
         }
         require(available.size == 1) {
+            reportLanFailure(NearbyDiagnostic.LanRouteUnavailable)
             "No unambiguous Wi-Fi/Ethernet route directly to this peer; cellular fallback disabled"
         }
         closeNetwork()
@@ -155,6 +160,7 @@ class AndroidGuestBridge internal constructor(
         if (selectedLan != null) {
             val addresses = manager.getLinkProperties(route)?.linkAddresses.orEmpty()
             check(addresses.any { selectedLan.matches(route.networkHandle, it.address, it.prefixLength) }) {
+                reportLanFailure(NearbyDiagnostic.LanSelectionChanged)
                 "The selected nearby device's network changed. Choose a recipient again."
             }
         }
@@ -168,7 +174,9 @@ class AndroidGuestBridge internal constructor(
                     activeSocket == null && activeListener == null)
                 connectingSocket = socket
             }
-            socket.connect(InetSocketAddress(peer, port), 8000)
+            observeOrdinaryLanConnect(::reportLanFailure) {
+                socket.connect(InetSocketAddress(peer, port), 8000)
+            }
             check(!cancelled.get()) { "Foreground session was cancelled" }
             socket.soTimeout = 250
             // fromSocket may borrow the Socket's fd before API 29. Keep both

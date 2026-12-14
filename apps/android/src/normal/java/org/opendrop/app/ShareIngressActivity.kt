@@ -377,7 +377,7 @@ class ShareIngressActivity : Activity() {
                 } else {
                     for ((index, source) in sources.withIndex()) {
                         position = index + 1
-                        updateStatus("Preparing granted source ${index + 1}/${sources.size}; hotspot socket not yet selected.")
+                        updateStatus("Preparing file ${index + 1} of ${sources.size}…")
                         val result = if (reverseTcp)
                             GuestNative.sendHotspot(localBridge, index, source.name,
                                 source.declaredSize ?: -1L, host, number)

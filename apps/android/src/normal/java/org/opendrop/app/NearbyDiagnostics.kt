@@ -1,10 +1,17 @@
 package org.opendrop.app
 
+import java.io.IOException
+import java.net.SocketTimeoutException
+
 /** Fixed, privacy-safe observations of actual nearby operations. No addresses,
  * identity material, filenames, peer-controlled strings or exception text.
  * A state is emitted only after the corresponding operation completes/fails.
  */
 enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = false) {
+    LanRouteUnavailable("No single direct Wi-Fi or Ethernet connection to this device.", true),
+    LanSelectionChanged("The selected device’s original local connection couldn’t be verified.", true),
+    LanConnectTimedOut("Couldn’t connect to the nearby device in time. Check that it’s still receiving.", true),
+    LanConnectFailed("Couldn’t connect to the nearby device. Check that it’s still receiving.", true),
     HotspotInterfaceSelected("One candidate local address found; checking listener"),
     HotspotInterfaceMissing("No eligible local address for the hotspot fallback", true),
     HotspotInterfaceAmbiguous("Hotspot fallback unavailable: local address or interface is ambiguous", true),
@@ -21,6 +28,22 @@ enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = fa
     HotspotWaitExpired("Hotspot wait expired without a permitted TCP peer", true),
     HotspotCancelled("Hotspot wait cancelled; no transfer authorized", true),
     PreNetworkFailed("Transfer preparation failed before hotspot listener selection", true),
+}
+
+/** Report only connection failures from this exact blocking connect call.
+ * Keep the original exception, cleanup, and attempt ownership at the caller. */
+internal inline fun observeOrdinaryLanConnect(
+    reportFailure: (NearbyDiagnostic) -> Unit,
+    connect: () -> Unit,
+) {
+    try {
+        connect()
+    } catch (failure: IOException) {
+        val reason = if (failure is SocketTimeoutException) NearbyDiagnostic.LanConnectTimedOut
+        else NearbyDiagnostic.LanConnectFailed
+        runCatching { reportFailure(reason) }
+        throw failure
+    }
 }
 
 /** A terminal result survives delayed ordinary-LAN discovery callbacks and
