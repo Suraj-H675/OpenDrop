@@ -11,11 +11,43 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
 
-/** Standalone hosted Android 15 phase; does not start a discovery worker/socket. */
-internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation) {
+/** Focus is additional evidence; neither phase injects a physical touch. */
+internal enum class NearbyRetryPhase(val argument: String, val receipt: String, val requiresFocus: Boolean) {
+    FOCUSED("nearby-retry-ui", "S1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET", true),
+    PROGRAMMATIC("nearby-retry-programmatic", "S1E_ANDROID_NEARBY_RETRY_PROGRAMMATIC:PASS_NO_SOCKET", false);
+
+    companion object {
+        fun select(argument: String): NearbyRetryPhase? = entries.singleOrNull { it.argument == argument }
+    }
+}
+
+internal enum class NearbyRetryReadiness(val stage: String) {
+    NOT_USABLE("original-not-usable"),
+    NOT_RESUMED("original-not-resumed"),
+    ROOT_NOT_VISIBLE("original-root-not-visible"),
+    FOCUS_MISSING("foreground-focus"),
+}
+
+internal fun nearbyRetryBlock(
+    phase: NearbyRetryPhase, usable: Boolean, resumed: Boolean, visible: Boolean, focused: Boolean,
+): NearbyRetryReadiness? = when {
+    !usable -> NearbyRetryReadiness.NOT_USABLE
+    !resumed -> NearbyRetryReadiness.NOT_RESUMED
+    !visible -> NearbyRetryReadiness.ROOT_NOT_VISIBLE
+    phase.requiresFocus && !focused -> NearbyRetryReadiness.FOCUS_MISSING
+    else -> null
+}
+
+/** Standalone hosted Android 15 phases; neither starts a discovery worker/socket. */
+internal class NearbyRetryUiChecks(
+    private val instrumentation: Instrumentation,
+    val phase: NearbyRetryPhase,
+) {
     private val activityType = ShareIngressActivity::class.java
     private val sessions = mutableListOf<InertSession>()
     private var bound: ShareIngressActivity? = null
+    // Main-thread only; true only after Android's actual original onResume returns.
+    private var resumed = false
     private val privateInstanceFactory = activityType.getDeclaredField("discoveryFactory").apply {
         check(type == NearbyDiscoveryFactory::class.java)
         check(java.lang.reflect.Modifier.isPrivate(modifiers))
@@ -68,6 +100,37 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
         check(activity === bound && privateInstanceFactory.get(activity) === factory)
     }
 
+    fun noteResumed(activity: Activity) {
+        requireInstalled(activity)
+        resumed = true
+    }
+
+    fun revokeResume(activity: Activity) {
+        requireInstalled(activity)
+        resumed = false
+    }
+
+    private fun readiness(activity: ShareIngressActivity, root: View?): NearbyRetryReadiness? {
+        requireInstalled(activity)
+        val visible = root != null && root.isAttachedToWindow && root.isShown &&
+            root.windowVisibility == View.VISIBLE && root.width > 0 && root.height > 0 &&
+            root.rootView === activity.window.decorView
+        return nearbyRetryBlock(
+            phase,
+            !activity.isFinishing && !activity.isDestroyed && !activity.isChangingConfigurations,
+            resumed, visible, activity.hasWindowFocus(),
+        )
+    }
+
+    private fun failReadiness(block: NearbyRetryReadiness?): Nothing =
+        throw AssertionError("nearby-ui:${block?.stage ?: "readiness-deadline"}")
+
+    private fun requireReadyRoot(activity: ShareIngressActivity): View {
+        val root = activity.findViewById<View>(android.R.id.content)
+        readiness(activity, root)?.let(::failReadiness)
+        return checkNotNull(root)
+    }
+
     fun verify() {
         check(Looper.myLooper() != Looper.getMainLooper())
         val context = instrumentation.targetContext
@@ -77,17 +140,14 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
             checkNotNull(activityType.cast(instrumentation.startActivitySync(intent)))
         }
         try {
-            atStep("foreground-focus") {
-                awaitActivityState(activity) {
-                    check(!activity.isFinishing && !activity.isDestroyed)
-                    activity.hasWindowFocus()
-                }
+            var blocked: NearbyRetryReadiness? = null
+            awaitActivityState(activity, onTimeout = { failReadiness(blocked) }) {
+                blocked = readiness(activity, activity.findViewById<View>(android.R.id.content))
+                blocked == null
             }
             onMain {
                 val (root, button) = atStep("initial-controls") {
-                    requireInstalled(activity)
-                    check(activity.hasWindowFocus() && !activity.isFinishing)
-                    val root = checkNotNull(activity.findViewById<View>(android.R.id.content))
+                    val root = requireReadyRoot(activity)
                     val button = views(root).filterIsInstance<Button>()
                         .single { it.text.toString() == "Search again" }
                     check(button.visibility == View.GONE && !button.isEnabled)
@@ -115,8 +175,10 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
                     check(!visible(finding))
                 }
 
-                val replacement = atStep("restart-on-tap") {
-                    check(button.performClick()) // actual packaged Button listener, no other input
+                val replacement = atStep("restart-on-button-invocation") {
+                    check(requireReadyRoot(activity) === root)
+                    check(button.isAttachedToWindow && button.isShown && button.isEnabled)
+                    check(button.performClick()) // actual packaged listener, not a physical touch
                     val next = checkNotNull(sessions.getOrNull(1))
                     check(sessions.size == 2 && next !== first && next.starts == 1 && next.closes == 0)
                     check(button.visibility == View.GONE && !button.isEnabled)
@@ -127,6 +189,7 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
 
                 // Neither a late callback nor a stale click can affect the replacement.
                 atStep("ignore-stale") {
+                    check(requireReadyRoot(activity) === root)
                     first.loseLink()
                     button.performClick()
                     check(sessions.size == 2 && replacement.closes == 0)
@@ -170,7 +233,11 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
         awaitActivityState(activity) { activity.isDestroyed }
     }
 
-    private fun awaitActivityState(activity: ShareIngressActivity, witness: () -> Boolean) {
+    private fun awaitActivityState(
+        activity: ShareIngressActivity,
+        onTimeout: () -> Nothing = { error("Expected hosted activity state was not reached") },
+        witness: () -> Boolean,
+    ) {
         val deadline = SystemClock.uptimeMillis() + 5_000
         while (SystemClock.uptimeMillis() < deadline) {
             var reached = false
@@ -185,7 +252,7 @@ internal class NearbyRetryUiChecks(private val instrumentation: Instrumentation)
             if (remaining <= 0) break
             SystemClock.sleep(minOf(25L, remaining))
         }
-        error("Expected hosted activity state was not reached")
+        onTimeout()
     }
 
     // Only call-site literals may be reported by the existing test runner.

@@ -28,7 +28,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         phase = arguments?.getString("phase") ?: "missing"
-        if (phase == "nearby-retry-ui") nearbyRetryUi = NearbyRetryUiChecks(this)
+        nearbyRetryUi = NearbyRetryPhase.select(phase)?.let { NearbyRetryUiChecks(this, it) }
         start()
     }
 
@@ -47,17 +47,41 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         super.callActivityOnStart(activity)
     }
 
+    override fun callActivityOnResume(activity: Activity) {
+        val lab = nearbyRetryUi
+        lab?.revokeResume(activity)
+        super.callActivityOnResume(activity)
+        lab?.noteResumed(activity)
+    }
+
+    override fun callActivityOnPause(activity: Activity) {
+        nearbyRetryUi?.revokeResume(activity)
+        super.callActivityOnPause(activity)
+    }
+
+    override fun callActivityOnStop(activity: Activity) {
+        nearbyRetryUi?.revokeResume(activity)
+        super.callActivityOnStop(activity)
+    }
+
+    override fun callActivityOnDestroy(activity: Activity) {
+        nearbyRetryUi?.revokeResume(activity)
+        super.callActivityOnDestroy(activity)
+    }
+
     override fun onStart() {
         val output = Bundle()
         try {
             var moveSupport: String? = null
             var restartWitness: String? = null
-            var nearbyRetryWitness = false
+            var nearbyRetryWitness: NearbyRetryPhase? = null
             when (phase) {
-                "nearby-retry-ui" -> {
+                NearbyRetryPhase.FOCUSED.argument, NearbyRetryPhase.PROGRAMMATIC.argument -> {
+                    val lab = checkNotNull(nearbyRetryUi)
+                    check(lab.phase.argument == phase)
                     checkpoint = "nearby-retry-no-socket"
-                    checkNotNull(nearbyRetryUi).verify()
-                    nearbyRetryWitness = true
+                    lab.verify()
+                    nearbyRetryWitness = lab.phase
                 }
                 "private-inbox-move" -> {
                     checkpoint = "private-no-replace-storage"
@@ -96,7 +120,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
             output.putString("stream", buildString {
                 append("S1E_ANDROID_ART_PASS:")
                 append(phase)
-                if (nearbyRetryWitness) append("\nS1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET")
+                nearbyRetryWitness?.let { append('\n').append(it.receipt) }
                 moveSupport?.let { append("\nS1E_ANDROID_PRIVATE_INBOX_MOVE:").append(it) }
                 restartWitness?.let {
                     append("\nS1E_ANDROID_FILE_JOURNAL_RESTART:").append(it)

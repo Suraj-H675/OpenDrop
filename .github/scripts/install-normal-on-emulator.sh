@@ -127,23 +127,43 @@ stop_fixture_process() {
   grep -Eq '^NAME[[:space:]]*$' <<< "$stopped" || return 1
   ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
 }
-require_nearby_retry_receipt() {
-  # Android's pretty printer omits the final code when a stream is present.
-  # This phase returns exactly one stream in raw mode. Reject extra lines,
-  # including duplicate markers, extra codes and raw terminal onError output.
-  local expected=$'INSTRUMENTATION_RESULT: stream=S1E_ANDROID_ART_PASS:nearby-retry-ui\nS1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET\nINSTRUMENTATION_CODE: -1'
-  [[ "$1" == "$expected" ]]
+expected_nearby_retry_receipt() {
+  # Match one complete raw stream and exactly one success code for the
+  # requested phase. Programmatic evidence never satisfies the focus gate.
+  case "$1" in
+    nearby-retry-programmatic)
+      printf '%s\n' $'INSTRUMENTATION_RESULT: stream=S1E_ANDROID_ART_PASS:nearby-retry-programmatic\nS1E_ANDROID_NEARBY_RETRY_PROGRAMMATIC:PASS_NO_SOCKET\nINSTRUMENTATION_CODE: -1'
+      ;;
+    nearby-retry-ui)
+      printf '%s\n' $'INSTRUMENTATION_RESULT: stream=S1E_ANDROID_ART_PASS:nearby-retry-ui\nS1E_ANDROID_NEARBY_RETRY_UI:PASS_NO_SOCKET\nINSTRUMENTATION_CODE: -1'
+      ;;
+    *) return 1 ;;
+  esac
 }
-run_nearby_retry_ui() {
-  local result
-  if ! result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -r -e phase nearby-retry-ui \
-    org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation | tr -d '\r')"; then
-    printf '%s\n' "$result"
-    echo 'Hosted nearby retry instrumentation did not complete' >&2
+report_nearby_retry_failure() {
+  local phase="$1" result="$2" line
+  # A failing instrument can print any text. Preserve useful diagnostics
+  # without allowing any line or control byte to masquerade as a host receipt.
+  while IFS= read -r line; do
+    printf 'Hosted nearby diagnostic (%s): %q\n' "$phase" "$line"
+  done <<< "$result"
+}
+run_nearby_retry_phase() {
+  local phase="$1" expected result
+  expected="$(expected_nearby_retry_receipt "$phase")" || return 1
+  if ! result="$(timeout --kill-after=5s 120s "${device[@]}" shell am instrument -w -r -e phase "$phase" \
+    org.opendrop.app.test/org.opendrop.app.GuestRuntimeInstrumentation 2>&1 | tr -d '\r')"; then
+    report_nearby_retry_failure "$phase" "$result"
+    printf 'Hosted nearby retry phase did not complete: %s\n' "$phase" >&2
     return 1
   fi
-  printf '%s\n' "$result"
-  require_nearby_retry_receipt "$result" || { echo 'Missing or invalid no-socket Activity receipt' >&2; return 1; }
+  if [[ "$result" != "$expected" ]]; then
+    report_nearby_retry_failure "$phase" "$result"
+    printf 'Missing or invalid no-socket Activity receipt: %s\n' "$phase" >&2
+    return 1
+  fi
+  printf '%s\n' "$expected"
+  printf 'S1E_ANDROID_HOSTED_NEARBY_VERIFIED:%s\n' "$phase"
 }
 run_storage_phase downloads-provider
 stop_fixture_process
@@ -154,9 +174,17 @@ run_storage_phase received-files-restart
 run_storage_phase private-inbox-move
 nearby_status=0
 if stop_fixture_process; then
-  run_nearby_retry_ui || nearby_status=$?
+  run_nearby_retry_phase nearby-retry-programmatic || nearby_status=1
+  # These are disjoint assertions, not retries. Require a new witnessed stop
+  # before starting the original, still-required window-focused phase.
+  if stop_fixture_process; then
+    run_nearby_retry_phase nearby-retry-ui || nearby_status=1
+  else
+    echo 'Refused nearby-retry-ui: previous target process not confirmed stopped' >&2
+    nearby_status=1
+  fi
 else
-  echo 'Refused nearby retry phase: previous target process not confirmed stopped' >&2
+  echo 'Refused both nearby phases: previous target process not confirmed stopped' >&2
   nearby_status=1
 fi
 # Preserve any phase failure, but attempt each exact uninstall and final
@@ -172,4 +200,4 @@ if [[ "$cleanup_status" != 0 ]]; then
   echo 'Exact hosted APK cleanup not verified' >&2
 fi
 [[ "$nearby_status" == 0 && "$cleanup_status" == 0 ]] || exit 1
-printf 'Normal APK %s: verified install, scoped storage, and inert Search again UI on a fresh API 35 x86-64 emulator; both packages removed. No peer transfer.\n' "$local_hash"
+printf 'Normal APK %s: verified install, scoped storage, programmatic and window-focused Search again assertions on a fresh API 35 x86-64 emulator; both packages removed. No physical input or peer transfer.\n' "$local_hash"
