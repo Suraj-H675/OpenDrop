@@ -4,7 +4,7 @@
 //! Android sender, automatic enrollment, or implicit trust upgrade.
 
 use opendrop_core::authorization::{request_linux_qt_guest_offer_consent, AuthenticatedSession};
-use opendrop_core::guest::{GuestAdmission, LinuxGuestVisibilityAction};
+use opendrop_core::guest::{GuestAdmission, GuestDiscoveryWindow, LinuxGuestVisibilityAction};
 use opendrop_core::guest_tls::LocalGuestIdentity;
 use opendrop_core::identity::DeviceId;
 use opendrop_core::journal::{FileOffer, Journal};
@@ -518,6 +518,8 @@ pub fn run() -> Result<(), &'static str> {
     let worker_live = running.clone();
     let worker_guest = guest.clone();
     let nearby_mode = settings.nearby;
+    let nearby_listener_receipt = Arc::new(Mutex::new(None));
+    let worker_listener_receipt = nearby_listener_receipt.clone();
     let worker = thread::spawn(move || match (listener, settings.reverse, nearby_mode) {
         (Some(listener), None, false) => accept_single_peer(
             listener,
@@ -535,6 +537,7 @@ pub fn run() -> Result<(), &'static str> {
             journal_path,
             events_tx,
             worker_live,
+            &worker_listener_receipt,
         ),
         _ => {}
     });
@@ -577,6 +580,13 @@ pub fn run() -> Result<(), &'static str> {
                     display(b"Guest visibility ended. New guest requests are blocked.\0");
                 }
                 was_guest_visible = visible;
+                if nearby_mode && visible {
+                    if let Some(status) =
+                        take_nearby_listener_status(&admission, &nearby_listener_receipt)
+                    {
+                        display_nearby_diagnostic(status);
+                    }
+                }
             }
         }
         let event = worker_events.poll(owner_stop_requested, &running);
@@ -792,6 +802,17 @@ fn connect_one_foreground_guest(
     }
 }
 
+type NearbyListenerReceiptSlot =
+    Mutex<Option<(GuestDiscoveryWindow, nearby_lan::LocalListenerReceipt)>>;
+
+fn take_nearby_listener_status(
+    admission: &GuestAdmission,
+    slot: &NearbyListenerReceiptSlot,
+) -> Option<&'static str> {
+    let (window, receipt) = slot.try_lock().ok()?.take()?;
+    receipt.owner_status(admission.owns_discovery_window(&window))
+}
+
 /// Normal-user local sharing. The owner opens temporary Everyone through the
 /// existing native Qt UI; this starts exactly one private interface-scoped
 /// discovery/transport session, not a background listener or a new protocol.
@@ -800,6 +821,7 @@ fn serve_one_automatically_discovered_guest(
     journal_path: PathBuf,
     ui: SyncSender<UiEvent>,
     running: Arc<AtomicBool>,
+    listener_receipt: &NearbyListenerReceiptSlot,
 ) {
     let Some(guest) = guest else {
         return;
@@ -821,7 +843,13 @@ fn serve_one_automatically_discovered_guest(
         }
         thread::sleep(Duration::from_millis(80));
     };
-    match nearby_lan::wait_for_nearby_transfer(&running, &visibility) {
+    let observe_listener = |receipt| {
+        // Receipt publication is best-effort and never waits on the UI.
+        if let Ok(mut slot) = listener_receipt.try_lock() {
+            *slot = Some((visibility.clone(), receipt));
+        }
+    };
+    match nearby_lan::wait_for_nearby_transfer(&running, &visibility, &observe_listener) {
         Ok(stream) => {
             let outcome = guest_runtime::route_nearby_connection(
                 stream,

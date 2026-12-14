@@ -27,10 +27,12 @@ const SESSION_DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 
 mod diagnostics;
-pub(super) use diagnostics::safe_ui_diagnostic;
 #[cfg(test)]
 use diagnostics::DIAGNOSTIC_COUNT_LIMIT;
-use diagnostics::{diagnostic_error, NearbyCounts, NearbyFailure, Observation};
+use diagnostics::{
+    diagnostic_error, LocalListenerLifetime, NearbyCounts, NearbyFailure, Observation,
+};
+pub(super) use diagnostics::{safe_ui_diagnostic, LocalListenerReceipt};
 
 pub(super) fn discovery_window_notice() -> String {
     diagnostics::owner_discovery_notice(SESSION_DISCOVERY_DEADLINE)
@@ -172,6 +174,7 @@ pub(super) fn directed_broadcast(link: &LocalLink) -> Ipv4Addr {
 pub(super) fn wait_for_nearby_transfer(
     running: &AtomicBool,
     visibility: &GuestDiscoveryWindow,
+    observe_listener: &dyn Fn(LocalListenerReceipt),
 ) -> io::Result<TcpStream> {
     let live = || running.load(Ordering::Acquire) && visibility.is_open();
     require_discovery_live(&live, NearbyCounts::default())?;
@@ -188,6 +191,7 @@ pub(super) fn wait_for_nearby_transfer(
         link,
         LinkKind::ProductionPhysical,
         SESSION_DISCOVERY_DEADLINE,
+        Some(observe_listener),
     )
 }
 
@@ -213,6 +217,7 @@ pub(super) fn wait_for_hosted_netns(
         link,
         LinkKind::IsolatedCiVeth,
         deadline,
+        None,
     )
 }
 
@@ -306,13 +311,18 @@ fn wait_on_link(
     link: LocalLink,
     kind: LinkKind,
     deadline: Duration,
+    mut observe_listener: Option<&dyn Fn(LocalListenerReceipt)>,
 ) -> io::Result<TcpStream> {
     let mut stats = NearbyCounts::default();
     require_discovery_live(live, stats)?;
-    let tcp = TcpListener::bind(SocketAddrV4::new(link.source, NEARBY_TCP_PORT))
+    let listener_address = SocketAddrV4::new(link.source, NEARBY_TCP_PORT);
+    let tcp = TcpListener::bind(listener_address)
         .map_err(|e| diagnostic_error(NearbyFailure::TcpListenerBind, stats, e.kind()))?;
     tcp.set_nonblocking(true)
         .map_err(|e| diagnostic_error(NearbyFailure::TcpListenerBind, stats, e.kind()))?;
+    // Locals drop in reverse declaration order: retire this witness before
+    // its exact TCP listener. No UI or receipt can clone the socket.
+    let listener_lifetime = observe_listener.is_some().then(LocalListenerLifetime::new);
     // UDP wildcard is *device-bound* using SO_BINDTODEVICE. In contrast,
     // TCP is never bound to a wildcard interface.
     require_discovery_live(live, stats)?;
@@ -349,6 +359,11 @@ fn wait_on_link(
         if Instant::now() >= next_announcement {
             // A broadcast failure must not trigger a WAN or DNS fallback.
             require_discovery_live(live, stats)?;
+            if let (Some(publish), Some(lifetime)) = (observe_listener.take(), &listener_lifetime) {
+                if let Some(receipt) = lifetime.observe_bound(listener_address, tcp.local_addr()) {
+                    publish(receipt);
+                }
+            }
             udp.send_to(&beacon, broadcast)
                 .map_err(|e| diagnostic_error(NearbyFailure::UdpSend, stats, e.kind()))?;
             next_announcement = Instant::now() + BEACON_INTERVAL;
@@ -457,6 +472,40 @@ mod tests {
             io::ErrorKind::Interrupted
         );
         assert!(running.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "hosted-guest-fixture")]
+    #[test]
+    fn nearby_listener_receipt_never_publishes_for_replaced_owner_or_closed_listener() {
+        let mut admission = opendrop_core::guest::GuestAdmission::new_closed();
+        admission.open_for_hosted_guest_fixture();
+        let original = admission.discovery_window().unwrap();
+        let expected = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), NEARBY_TCP_PORT);
+        let slot = super::super::NearbyListenerReceiptSlot::default();
+        let lifetime = LocalListenerLifetime::new();
+        let receipt = || {
+            lifetime
+                .observe_bound(expected, Ok(expected.into()))
+                .unwrap()
+        };
+
+        *slot.lock().unwrap() = Some((original.clone(), receipt()));
+        let occupied = slot.lock().unwrap();
+        assert!(super::super::take_nearby_listener_status(&admission, &slot).is_none());
+        drop(occupied);
+        assert!(super::super::take_nearby_listener_status(&admission, &slot)
+            .unwrap()
+            .contains("Phone reachability is not verified"));
+        assert!(super::super::take_nearby_listener_status(&admission, &slot).is_none());
+
+        *slot.lock().unwrap() = Some((original, receipt()));
+        admission.revoke_from_owner();
+        admission.open_for_hosted_guest_fixture();
+        assert!(super::super::take_nearby_listener_status(&admission, &slot).is_none());
+
+        *slot.lock().unwrap() = Some((admission.discovery_window().unwrap(), receipt()));
+        drop(lifetime);
+        assert!(super::super::take_nearby_listener_status(&admission, &slot).is_none());
     }
 
     #[test]

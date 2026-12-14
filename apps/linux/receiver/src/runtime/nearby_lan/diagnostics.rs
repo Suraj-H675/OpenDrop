@@ -1,7 +1,11 @@
 //! Owner-visible discovery feedback only. The counters never identify a peer or
 //! decide whether any connection, trust decision or transfer may proceed.
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 /// Permission opened, not an assertion that a listener is bound or a phone
@@ -11,6 +15,50 @@ pub(crate) fn owner_discovery_notice(search_limit: Duration) -> String {
         "Guest requests allowed. Nearby mode looks for one connection for up to {} seconds. Every file needs approval.",
         search_limit.as_secs()
     )
+}
+
+/// Created after binding and dropped before the original listening socket.
+/// The receipt retains the status bit, never the socket or its lifetime.
+pub(crate) struct LocalListenerLifetime(Arc<AtomicBool>);
+
+impl LocalListenerLifetime {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn observe_bound(
+        &self,
+        expected: SocketAddrV4,
+        actual: io::Result<SocketAddr>,
+    ) -> Option<LocalListenerReceipt> {
+        if expected.ip().is_unspecified()
+            || expected.port() == 0
+            || actual.ok()? != SocketAddr::V4(expected)
+        {
+            return None;
+        }
+        Some(LocalListenerReceipt(self.0.clone()))
+    }
+}
+
+impl Drop for LocalListenerLifetime {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Local observation only; no endpoint or peer data is retained.
+pub(crate) struct LocalListenerReceipt(Arc<AtomicBool>);
+
+impl LocalListenerReceipt {
+    pub(crate) fn owner_status(&self, original_window_current: bool) -> Option<&'static str> {
+        if !original_window_current || !self.0.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            "Linux’s local nearby TCP listener was open when checked. Phone reachability is not verified. Files still need approval.",
+        )
+    }
 }
 
 // All counters saturate: untrusted UDP cannot create unbounded logs or UI.
@@ -163,6 +211,47 @@ mod tests {
             "Guest requests allowed. Nearby mode looks for one connection for up to 120 seconds. Every file needs approval."
         );
         assert!(owner_discovery_notice(Duration::from_secs(35)).contains("up to 35 seconds"));
+    }
+
+    #[test]
+    fn local_listener_receipt_requires_exact_nonwildcard_endpoint_readback() {
+        let origin = LocalListenerLifetime::new();
+        let expected = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 43991);
+        assert!(origin
+            .observe_bound(expected, Ok(expected.into()))
+            .is_some());
+        for wrong in [
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 11), 43991),
+            SocketAddrV4::new(*expected.ip(), 43992),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 43991),
+        ] {
+            assert!(origin.observe_bound(expected, Ok(wrong.into())).is_none());
+        }
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 43991);
+        assert!(origin
+            .observe_bound(wildcard, Ok(wildcard.into()))
+            .is_none());
+        assert!(origin
+            .observe_bound(expected, Err(io::Error::other("unavailable")))
+            .is_none());
+    }
+
+    #[test]
+    fn local_listener_receipt_expires_and_never_claims_phone_reachability() {
+        let origin = LocalListenerLifetime::new();
+        let expected = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 43991);
+        let receipt = origin.observe_bound(expected, Ok(expected.into())).unwrap();
+        assert_eq!(
+            receipt.owner_status(true),
+            Some("Linux’s local nearby TCP listener was open when checked. Phone reachability is not verified. Files still need approval."),
+        );
+        assert_eq!(receipt.owner_status(false), None);
+        drop(origin);
+        let replacement = LocalListenerLifetime::new();
+        assert!(replacement
+            .observe_bound(expected, Ok(expected.into()))
+            .is_some());
+        assert_eq!(receipt.owner_status(true), None);
     }
 
     #[test]
