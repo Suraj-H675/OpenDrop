@@ -144,6 +144,11 @@ internal class NearbyStatusPolicy {
                 // Keep an actual transport diagnostic unless the engine has more
                 // specific receipt uncertainty or is settling a provisional stop.
                 if (!terminal || stopMessageShown || result.pending) last = result.message
+                // A failed receipt-only check says nothing about the earlier upload.
+                // Pending outcomes and an exact prior cleanup warning already say not to resend.
+                if (recoveringId != null && !result.pending && cleanupWarning == null) {
+                    last += " This check did not determine whether the original file arrived. Do not resend."
+                }
                 if (confirmedFiles > 0 && total > 1)
                     last += " Earlier files confirmed by the receiver: $confirmedFiles of $total."
                 terminal = true
