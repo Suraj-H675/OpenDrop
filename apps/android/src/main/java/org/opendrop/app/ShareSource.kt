@@ -8,6 +8,18 @@ import android.provider.OpenableColumns
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 
+internal enum class ShareSelectionLimit(val notice: String) {
+    ItemCount("Choose up to ${ShareSource.MAX_ITEMS} files at a time, then share again."),
+    FileSize("One selected file is over OpenDrop’s ${ShareSource.MAX_FILE_MIB} MiB limit. Choose a smaller file and share again."),
+}
+
+internal class ShareSelectionOverLimit(val limit: ShareSelectionLimit) : IllegalArgumentException()
+
+/** Only show fixed messages, never provider error text, paths, names, or content. */
+internal fun shareSelectionFailureNotice(failure: Exception): String =
+    (failure as? ShareSelectionOverLimit)?.limit?.notice
+        ?: "This share could not be opened: missing/revoked grant or unsupported content."
+
 /** A single scoped URI, or a bounded explicit text share. Never a file path. */
 data class SharedFile(
     val uri: Uri?,
@@ -21,8 +33,9 @@ data class SharedFile(
  * persistable grant, copy a complete file into RAM, or drop additional items.
  */
 internal object ShareSource {
-    private const val MAX_ITEMS = 16
-    private const val MAX_BYTES = 64L * 1024L * 1024L
+    const val MAX_ITEMS = 16
+    const val MAX_FILE_MIB = 64
+    private const val MAX_BYTES = MAX_FILE_MIB * 1024L * 1024L
     private const val MAX_TEXT = 64 * 1024
 
     fun parse(intent: Intent, resolver: ContentResolver): List<SharedFile> {
@@ -45,9 +58,8 @@ internal object ShareSource {
         require(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
             "Sending app did not grant scoped read permission"
         }
-        require(uris.isNotEmpty() && uris.size <= MAX_ITEMS) {
-            "Select between 1 and 16 files"
-        }
+        require(uris.isNotEmpty()) { "Select between 1 and 16 files" }
+        if (uris.size > MAX_ITEMS) throw ShareSelectionOverLimit(ShareSelectionLimit.ItemCount)
         require(uris.distinct().size == uris.size) { "Repeated share URI" }
         return uris.mapIndexed { index, uri ->
             require(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrEmpty()) {
@@ -75,7 +87,7 @@ internal object ShareSource {
             // SIZE is optional and some providers use -1 for unknown-length
             // pipes. Prehash the bounded stream; never guess/truncate.
             val size = details?.second?.takeIf { it >= 0L }
-            require(size == null || size <= MAX_BYTES) { "File exceeds 64 MiB" }
+            if (size != null && size > MAX_BYTES) throw ShareSelectionOverLimit(ShareSelectionLimit.FileSize)
             val mime = (resolver.getType(uri) ?: intent.type ?: "application/octet-stream")
                 .takeIf { it.length in 3..128 && !it.any(Char::isISOControl) }
                 ?: "application/octet-stream"

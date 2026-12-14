@@ -60,8 +60,8 @@ class ShareIngressActivity : Activity() {
             sources = emptyList() // recovery-only after restart; never resend automatically
         } else {
             try { sources = ShareSource.parse(intent, contentResolver) }
-            catch (_: Exception) {
-                error = "This share could not be opened: missing/revoked grant or unsupported content."
+            catch (failure: Exception) {
+                error = shareSelectionFailureNotice(failure)
             }
         }
 
@@ -78,7 +78,7 @@ class ShareIngressActivity : Activity() {
                 "Recover a previous completion without uploading again. Nearby receivers appear automatically."
             else if (error == null)
                 sources.joinToString("\n") { "${it.name} · ${it.mime} · ${it.declaredSize?.toString() ?: "unknown size"}" } +
-                    "\n\nEach file requires a fresh receiver approval. 64 MiB maximum per file."
+                    "\n\nEach file requires a fresh receiver approval. ${ShareSource.MAX_FILE_MIB} MiB maximum per file."
             else error
             textSize = 15f
         })
