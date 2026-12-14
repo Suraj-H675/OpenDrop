@@ -24,7 +24,7 @@ internal data class ObservedLan(val networkHandle: Long, val local: Inet4Address
  * as its listener and a continuous series of fresh observations on that link. */
 internal class NearbyRecipients {
     class Scan
-    class Choice(val candidate: NearbyLocalWire.Candidate, val lan: ObservedLan)
+    class Choice(val candidate: NearbyLocalWire.Candidate, val lan: ObservedLan, val scan: Scan)
     private data class Entry(val choice: Choice, var seen: Long)
     private var scan: Scan? = null
     private val entries = mutableMapOf<NearbyLocalWire.Candidate, Entry>()
@@ -61,7 +61,7 @@ internal class NearbyRecipients {
                 if (seen < oldest.value.seen) return null
                 entries.remove(oldest.key)
             }
-            entries[candidate] = Entry(Choice(candidate, lan), seen)
+            entries[candidate] = Entry(Choice(candidate, lan, owner), seen)
         } else if (seen > existing.seen) {
             existing.seen = seen
         }

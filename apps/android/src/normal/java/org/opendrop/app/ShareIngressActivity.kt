@@ -198,6 +198,7 @@ class ShareIngressActivity : Activity() {
         fun unavailable(message: String) = runOnUiThread {
             if (nearby.isCurrent(scan)) {
                 stopDiscovery()
+                recipientChoices.dismissNearby(scan)
                 updateDiscoveryStatus(message)
                 setNearbyRetry(true)
             }
@@ -219,9 +220,9 @@ class ShareIngressActivity : Activity() {
 
     private fun chooseRecipient(recoveryId: String?) {
         if (!canChooseRecipient()) return
-        val route = RecipientChoice.Route(recoveryId)
-        recipientChoices.begin(route)
         val candidates = nearby.choices(SystemClock.elapsedRealtime())
+        val route = RecipientChoice.Route(recoveryId, candidates.firstOrNull()?.scan)
+        recipientChoices.begin(route)
         if (candidates.isEmpty()) {
             // Only offer the existing-hotspot fallback. A candidate address
             // neither proves hotspot ownership nor authenticates the receiver.

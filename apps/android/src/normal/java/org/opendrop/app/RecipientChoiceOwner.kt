@@ -4,7 +4,7 @@ package org.opendrop.app
  * The immutable route carries the exact selection to dispatch; null means a new share. */
 internal sealed interface RecipientChoice {
     class Lookup : RecipientChoice
-    class Route(val recoveryId: String?) : RecipientChoice
+    class Route(val recoveryId: String?, val nearbyScan: NearbyRecipients.Scan? = null) : RecipientChoice
 }
 
 /** Main-thread ownership of the single visible recipient dialog. Dialog dismissal
@@ -37,6 +37,12 @@ internal class RecipientChoiceOwner<D : Any>(private val dismiss: (D) -> Unit) {
         if (!isCurrent(choice) || dialog !== shown) return false
         invalidate() // retire before dismissing, advancing stages or invoking the bridge
         return true
+    }
+
+    /** Only retire a LAN chooser that was opened from this exact scan. The
+     * recovery-record list and the explicit existing-hotspot choice are separate. */
+    fun dismissNearby(owner: NearbyRecipients.Scan) {
+        if ((step as? RecipientChoice.Route)?.nearbyScan === owner) invalidate()
     }
 
     fun invalidate() {
