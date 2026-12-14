@@ -518,32 +518,26 @@ pub fn run() -> Result<(), &'static str> {
     let worker_live = running.clone();
     let worker_guest = guest.clone();
     let nearby_mode = settings.nearby;
-    let worker = thread::spawn(
-        move || match (listener, settings.reverse, nearby_mode) {
-            (Some(listener), None, false) => accept_single_peer(
-                listener,
-                config,
-                worker_guest,
-                journal_path,
-                events_tx,
-                worker_live,
-            ),
-            (None, Some(route), false) => connect_one_foreground_guest(
-                route,
-                worker_guest,
-                journal_path,
-                events_tx,
-                worker_live,
-            ),
-            (None, None, true) => serve_one_automatically_discovered_guest(
-                worker_guest,
-                journal_path,
-                events_tx,
-                worker_live,
-            ),
-            _ => {}
-        },
-    );
+    let worker = thread::spawn(move || match (listener, settings.reverse, nearby_mode) {
+        (Some(listener), None, false) => accept_single_peer(
+            listener,
+            config,
+            worker_guest,
+            journal_path,
+            events_tx,
+            worker_live,
+        ),
+        (None, Some(route), false) => {
+            connect_one_foreground_guest(route, worker_guest, journal_path, events_tx, worker_live)
+        }
+        (None, None, true) => serve_one_automatically_discovered_guest(
+            worker_guest,
+            journal_path,
+            events_tx,
+            worker_live,
+        ),
+        _ => {}
+    });
     let mut worker_events = WorkerEventReceiver::new(events_rx);
     let mut was_guest_visible = false;
     let mut terminal_nearby_result_visible = false;
