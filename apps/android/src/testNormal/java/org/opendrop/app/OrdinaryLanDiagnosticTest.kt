@@ -95,6 +95,35 @@ class OrdinaryLanDiagnosticTest {
         assertTrue(diagnostics.isEmpty())
     }
 
+    @Test fun genericSenderFailureBeforeLanEntryHasItsOwnFixedReason() {
+        val privateDetail = "provider error: private fake address"
+        val diagnostic = ordinaryLanPreparationFeedback("ERROR: $privateDetail", 0, 0, false)
+        assertEquals(NearbyDiagnostic.LanPreparationFailed, diagnostic)
+        assertTrue(diagnostic!!.terminalFailure)
+        assertFalse(diagnostic.label.contains(privateDetail))
+        assertTrue(diagnostic.label.contains("for this file"))
+    }
+
+    @Test fun lanEntryStopAndNonGenericNativeResultsAreNotPreparationFailures() {
+        assertEquals(null, ordinaryLanPreparationFeedback("ERROR", 4, 5, false))
+        assertEquals(null, ordinaryLanPreparationFeedback("ERROR", 4, 4, true))
+        for (reply in listOf(null, "", "CANCELLED", "REJECTED", "PENDING", "OK:0123456789abcdef0123456789abcdef")) {
+            assertEquals(reply, null, ordinaryLanPreparationFeedback(reply, 4, 4, false))
+        }
+    }
+
+    @Test fun preparationFeedbackUsesTheCurrentFileEvenAfterPriorLanSuccess() {
+        val status = NearbyStatusPolicy()
+        val owner = status.resetForOwnerAttempt()
+        val first = GuestReceiptResult.parse("OK:0123456789abcdef0123456789abcdef", null)
+        assertTrue(status.recordResult(owner, first, 1, 2))
+        val diagnostic = ordinaryLanPreparationFeedback("ERROR: do not display", 1, 1, false)!!
+        assertTrue(status.acceptForOwner(owner, diagnostic.label, diagnostic.terminalFailure))
+        assertFalse(status.recordResult(owner, GuestReceiptResult.parse("ERROR", null), 2, 2))
+        assertTrue(status.current().startsWith(diagnostic.label))
+        assertTrue(status.current().contains("Earlier files confirmed by the receiver: 1 of 2."))
+    }
+
     @Test fun exactEarlyLanReasonSurvivesTheGenericNativeFailureAndNewDiscovery() {
         for (diagnostic in listOf(
             NearbyDiagnostic.LanRouteUnavailable,

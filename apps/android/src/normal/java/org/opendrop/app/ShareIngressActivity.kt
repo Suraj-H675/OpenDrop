@@ -379,12 +379,19 @@ class ShareIngressActivity : Activity() {
                     for ((index, source) in sources.withIndex()) {
                         position = index + 1
                         updateStatus("Preparing file ${index + 1} of ${sources.size}…")
+                        val lanOpenCountBefore = localBridge.lanOpenInvocationCount()
                         val result = if (reverseTcp)
                             GuestNative.sendHotspot(localBridge, index, source.name,
                                 source.declaredSize ?: -1L, host, number)
                         else GuestNative.sendOne(
                             localBridge, index, source.name, source.declaredSize ?: -1L, host, number)
                         val outcome = GuestReceiptResult.parse(result, null)
+                        if (!reverseTcp) {
+                            ordinaryLanPreparationFeedback(
+                                result, lanOpenCountBefore, localBridge.lanOpenInvocationCount(),
+                                localBridge.isCancelled(),
+                            )?.let { nearbyStatus.acceptForOwner(token, it.label, it.terminalFailure) }
+                        }
                         if (reverseTcp && outcome is GuestReceiptResult.Unconfirmed && !outcome.pending &&
                             !localBridge.isCancelled() && !localBridge.reachedHotspotSelection()) {
                             nearbyStatus.acceptForOwner(token, NearbyDiagnostic.PreNetworkFailed.label, true)

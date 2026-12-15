@@ -23,6 +23,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** App-owned Android trust, ContentResolver and LAN-route boundary.
  *
@@ -44,6 +45,7 @@ class AndroidGuestBridge internal constructor(
     ) : this(activity, shares, null, onDiagnostic)
 
     private val cancelled = AtomicBoolean(false)
+    private val lanOpenInvocations = AtomicInteger(0)
     private val sasDialog = SasDialogOwner<AlertDialog>(SystemClock::elapsedRealtime, 120_000L)
     // JNI compares this exact bridge-owned throwable. A provider exception,
     // even one of the same type or text during a stop, is not this signal.
@@ -67,6 +69,8 @@ class AndroidGuestBridge internal constructor(
     fun isCancelled(): Boolean = cancelled.get()
 
     fun reachedHotspotSelection(): Boolean = hotspotSelectionReached
+
+    internal fun lanOpenInvocationCount(): Int = lanOpenInvocations.get()
 
     private fun report(code: NearbyDiagnostic, count: Int = 0) {
         // A diagnostic failure cannot authorize a route, trust or file transfer.
@@ -147,6 +151,8 @@ class AndroidGuestBridge internal constructor(
         }
 
     fun openLanSocket(host: String, port: Int): Int {
+        // Count entry before any guard or I/O: even a rejected route is not preparation.
+        lanOpenInvocations.incrementAndGet()
         check(!cancelled.get()) { "Foreground sender was cancelled" }
         require(port in 1..65535)
         val peer = if (selectedLan == null) privateIPv4(host) else numericPrivateIPv4(host).also {

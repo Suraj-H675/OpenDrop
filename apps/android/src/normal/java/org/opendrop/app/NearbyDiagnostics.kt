@@ -10,6 +10,7 @@ import java.net.SocketTimeoutException
  * A state is emitted only after the corresponding operation completes/fails.
  */
 enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = false) {
+    LanPreparationFailed("This phone couldn’t start the share. No connection was attempted for this file.", true),
     LanRouteUnavailable("No single direct Wi-Fi or Ethernet connection to this device.", true),
     LanSelectionChanged("The selected device’s original local connection couldn’t be verified.", true),
     LanConnectTimedOut("Couldn’t connect to the nearby device in time. Check that it’s still receiving.", true),
@@ -32,6 +33,18 @@ enum class NearbyDiagnostic(val label: String, val terminalFailure: Boolean = fa
     HotspotWaitExpired("Hotspot wait expired without a permitted TCP peer", true),
     HotspotCancelled("Hotspot wait cancelled; no transfer authorized", true),
     PreNetworkFailed("Transfer preparation failed before hotspot listener selection", true),
+}
+
+/** Give a preparation-stage reason only for the private send JNI's generic
+ * failure when this exact file did not enter the ordinary LAN bridge. */
+internal fun ordinaryLanPreparationFeedback(
+    nativeReply: String?,
+    lanOpenCountBefore: Int,
+    lanOpenCountAfter: Int,
+    ownerCancelled: Boolean,
+): NearbyDiagnostic? = NearbyDiagnostic.LanPreparationFailed.takeIf {
+    !ownerCancelled && lanOpenCountBefore == lanOpenCountAfter &&
+        nativeReply?.substringBefore(':') == "ERROR"
 }
 
 internal enum class OrdinaryLanConnectCause { Refused, Unreachable }
