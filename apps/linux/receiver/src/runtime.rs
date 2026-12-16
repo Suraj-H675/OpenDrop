@@ -10,7 +10,9 @@ use opendrop_core::identity::DeviceId;
 use opendrop_core::journal::{FileOffer, Journal};
 use opendrop_core::receiver::ReceiveState;
 use opendrop_core::wire::{Control, Frame, WireRecoveryCredential};
-use opendrop_linux_receiver::storage::LinuxReceiverStorage;
+use opendrop_linux_receiver::storage::{
+    LinuxReceiverStorage, NearbyInboundObservation, NearbyLifecycleEnd, NearbyLifecycleReceipt,
+};
 use opendrop_linux_receiver::tls::load_provisioned_tls;
 use opendrop_linux_receiver::{ForegroundLinuxReceiver, SessionCancellation};
 use rustls::{ServerConnection, StreamOwned};
@@ -481,9 +483,13 @@ pub fn run() -> Result<(), &'static str> {
     } else {
         guest
     };
-    let storage =
-        LinuxReceiverStorage::open_private(&settings.private_root, &settings.default_destination)
-            .map_err(|_| "Private staging or owner destination directory is unsafe.")?;
+    let record_nearby_status = settings.nearby && settings.guest_ephemeral_once;
+    let storage = LinuxReceiverStorage::open_private_for_session(
+        &settings.private_root,
+        &settings.default_destination,
+        record_nearby_status,
+    )
+    .map_err(|_| "Private staging or owner destination directory is unsafe.")?;
     let journal_path = settings.private_root.join("journal.sqlite");
     let mut journal = Journal::open(&journal_path)
         .map_err(|_| "The private receive journal could not be opened safely.")?;
@@ -520,26 +526,35 @@ pub fn run() -> Result<(), &'static str> {
     let nearby_mode = settings.nearby;
     let nearby_listener_receipt = Arc::new(Mutex::new(None));
     let worker_listener_receipt = nearby_listener_receipt.clone();
-    let worker = thread::spawn(move || match (listener, settings.reverse, nearby_mode) {
-        (Some(listener), None, false) => accept_single_peer(
-            listener,
-            config,
-            worker_guest,
-            journal_path,
-            events_tx,
-            worker_live,
-        ),
-        (None, Some(route), false) => {
-            connect_one_foreground_guest(route, worker_guest, journal_path, events_tx, worker_live)
+    let worker = thread::spawn(move || {
+        let mut nearby_status = record_nearby_status.then(NearbyLifecycleReceipt::default);
+        match (listener, settings.reverse, nearby_mode) {
+            (Some(listener), None, false) => accept_single_peer(
+                listener,
+                config,
+                worker_guest,
+                journal_path,
+                events_tx,
+                worker_live,
+            ),
+            (None, Some(route), false) => connect_one_foreground_guest(
+                route,
+                worker_guest,
+                journal_path,
+                events_tx,
+                worker_live,
+            ),
+            (None, None, true) => serve_one_automatically_discovered_guest(
+                worker_guest,
+                journal_path,
+                events_tx,
+                worker_live,
+                &worker_listener_receipt,
+                nearby_status.as_mut(),
+            ),
+            _ => {}
         }
-        (None, None, true) => serve_one_automatically_discovered_guest(
-            worker_guest,
-            journal_path,
-            events_tx,
-            worker_live,
-            &worker_listener_receipt,
-        ),
-        _ => {}
+        nearby_status
     });
     let mut worker_events = WorkerEventReceiver::new(events_rx);
     let mut was_guest_visible = false;
@@ -631,9 +646,14 @@ pub fn run() -> Result<(), &'static str> {
     // A worker delivering its last status through the bounded channel must
     // never deadlock shutdown when the owner deliberately closes this UI.
     drop(worker_events);
-    worker
+    let nearby_status = worker
         .join()
         .map_err(|_| "Receiver worker stopped unexpectedly.")?;
+    if let Some(status) = nearby_status {
+        // Optional receipt only: even a failed report (or unusable stderr)
+        // cannot change the normal receiver shutdown result.
+        let _ = storage.record_one_time_nearby_status(&status);
+    }
     Ok(())
 }
 
@@ -649,6 +669,7 @@ fn guest_owner_approval(
         &request.active,
     )
     .and_then(|grant| {
+        storage.observe_one_time_nearby_destination(grant.pinned_directory());
         ForegroundLinuxReceiver::after_guest_owner_approval(
             grant,
             journal,
@@ -822,6 +843,7 @@ fn serve_one_automatically_discovered_guest(
     ui: SyncSender<UiEvent>,
     running: Arc<AtomicBool>,
     listener_receipt: &NearbyListenerReceiptSlot,
+    mut nearby_status: Option<&mut NearbyLifecycleReceipt>,
 ) {
     let Some(guest) = guest else {
         return;
@@ -843,14 +865,30 @@ fn serve_one_automatically_discovered_guest(
         }
         thread::sleep(Duration::from_millis(80));
     };
+    if let Some(status) = nearby_status.as_deref_mut() {
+        status.window_observed = true;
+    }
     let observe_listener = |receipt| {
         // Receipt publication is best-effort and never waits on the UI.
         if let Ok(mut slot) = listener_receipt.try_lock() {
             *slot = Some((visibility.clone(), receipt));
         }
     };
-    match nearby_lan::wait_for_nearby_transfer(&running, &visibility, &observe_listener) {
+    match nearby_lan::wait_for_nearby_transfer(
+        &running,
+        &visibility,
+        &observe_listener,
+        nearby_status.as_deref_mut(),
+    ) {
         Ok(stream) => {
+            if let Some(status) = nearby_status.as_deref_mut() {
+                status.end = match status.inbound {
+                    NearbyInboundObservation::EligibleEndpoint => {
+                        NearbyLifecycleEnd::IncomingHandoff
+                    }
+                    _ => NearbyLifecycleEnd::ReverseHandoff,
+                };
+            }
             let outcome = guest_runtime::route_nearby_connection(
                 stream,
                 &guest,
@@ -869,6 +907,9 @@ fn serve_one_automatically_discovered_guest(
             let _ = ui.send(UiEvent::NearbyDiagnostic(message.to_owned()));
         }
         Err(error) => {
+            if let Some(status) = nearby_status {
+                status.end = nearby_lan::lifecycle_end(&error);
+            }
             if let Some(safe) = nearby_lan::safe_ui_diagnostic(&error) {
                 let _ = ui.send(UiEvent::NearbyDiagnostic(safe));
             } else {

@@ -15,6 +15,7 @@ use opendrop_core::nearby::{
     AdvertisedRole, DiscoveryRejection, NearbyBeacon, NearbyCandidate, TcpDirection,
     NEARBY_TCP_PORT, NEARBY_UDP_PORT,
 };
+use opendrop_linux_receiver::storage::{NearbyInboundObservation, NearbyLifecycleReceipt};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io;
@@ -32,7 +33,7 @@ use diagnostics::DIAGNOSTIC_COUNT_LIMIT;
 use diagnostics::{
     diagnostic_error, LocalListenerLifetime, NearbyCounts, NearbyFailure, Observation,
 };
-pub(super) use diagnostics::{safe_ui_diagnostic, LocalListenerReceipt};
+pub(super) use diagnostics::{lifecycle_end, safe_ui_diagnostic, LocalListenerReceipt};
 
 pub(super) fn discovery_window_notice() -> String {
     diagnostics::owner_discovery_notice(SESSION_DISCOVERY_DEADLINE)
@@ -195,6 +196,7 @@ pub(super) fn wait_for_nearby_transfer(
     running: &AtomicBool,
     visibility: &GuestDiscoveryWindow,
     observe_listener: &dyn Fn(LocalListenerReceipt),
+    evidence: Option<&mut NearbyLifecycleReceipt>,
 ) -> io::Result<TcpStream> {
     let live = || running.load(Ordering::Acquire) && visibility.is_open();
     require_discovery_live(&live, NearbyCounts::default())?;
@@ -212,6 +214,7 @@ pub(super) fn wait_for_nearby_transfer(
         LinkKind::ProductionPhysical,
         SESSION_DISCOVERY_DEADLINE,
         Some(observe_listener),
+        evidence,
     )
 }
 
@@ -237,6 +240,7 @@ pub(super) fn wait_for_hosted_netns(
         link,
         LinkKind::IsolatedCiVeth,
         deadline,
+        None,
         None,
     )
 }
@@ -332,6 +336,7 @@ fn wait_on_link(
     kind: LinkKind,
     deadline: Duration,
     mut observe_listener: Option<&dyn Fn(LocalListenerReceipt)>,
+    mut evidence: Option<&mut NearbyLifecycleReceipt>,
 ) -> io::Result<TcpStream> {
     let mut stats = NearbyCounts::default();
     require_discovery_live(live, stats)?;
@@ -387,16 +392,27 @@ fn wait_on_link(
             require_discovery_live(live, stats)?;
             if let (Some(publish), Some(lifetime)) = (observe_listener.take(), &listener_lifetime) {
                 if let Some(receipt) = lifetime.observe_bound(listener_address, tcp.local_addr()) {
+                    if let Some(status) = evidence.as_deref_mut() {
+                        status.listener_verified = true;
+                    }
                     publish(receipt);
                 }
             }
-            beacon_sender
+            let sent = beacon_sender
                 .send_to(&beacon, broadcast)
                 .map_err(|e| diagnostic_error(NearbyFailure::UdpSend, stats, e.kind()))?;
+            if sent == beacon.len() {
+                if let Some(status) = evidence.as_deref_mut() {
+                    status.broadcast_submitted = true;
+                }
+            }
             next_announcement = Instant::now() + BEACON_INTERVAL;
         }
         require_discovery_live(live, stats)?;
         if let Some((socket, source)) = check_tcp_accept(tcp.accept(), live, stats)? {
+            if let Some(status) = evidence.as_deref_mut() {
+                status.inbound = NearbyInboundObservation::SocketAccepted;
+            }
             if let SocketAddr::V4(v4) = source {
                 let candidate =
                     NearbyCandidate::from_packet(&beacon, *v4.ip(), link.source, link.prefix);
@@ -409,6 +425,9 @@ fn wait_on_link(
                     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
                     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
                     require_discovery_live(live, stats)?;
+                    if let Some(status) = evidence.as_deref_mut() {
+                        status.inbound = NearbyInboundObservation::EligibleEndpoint;
+                    }
                     return Ok(socket);
                 }
             }

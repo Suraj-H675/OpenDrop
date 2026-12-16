@@ -21,7 +21,10 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use crate::inventory::{self, RestartReport};
 
@@ -94,7 +97,89 @@ fn verified_stage_entry(dir: &File, name: &str, dev: u64, ino: u64) -> Result<bo
     Ok(true)
 }
 
+const NEARBY_STATUS_FILE: &str = "nearby-status-v1";
+
+/// Local transport evidence, never authorization, authenticated peer or receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NearbyInboundObservation {
+    #[default]
+    NotObserved,
+    SocketAccepted,
+    EligibleEndpoint,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NearbyLifecycleEnd {
+    #[default]
+    GuestWindowNotObserved,
+    LinkUnavailable,
+    ListenerRefused,
+    DiscoverySetupRefused,
+    DiscoveryFailed,
+    DiscoveryExpired,
+    VisibilityEnded,
+    InboundAcceptFailed,
+    ReverseConnectFailed,
+    IncomingHandoff,
+    ReverseHandoff,
+    OtherFailure,
+}
+
+#[derive(Debug, Default)]
+pub struct NearbyLifecycleReceipt {
+    pub window_observed: bool,
+    pub listener_verified: bool,
+    pub broadcast_submitted: bool,
+    pub inbound: NearbyInboundObservation,
+    pub end: NearbyLifecycleEnd,
+}
+
+impl NearbyLifecycleReceipt {
+    fn encode(&self) -> String {
+        let observed = |seen| if seen { "observed" } else { "not-observed" };
+        let inbound = match self.inbound {
+            NearbyInboundObservation::NotObserved => "not-observed",
+            NearbyInboundObservation::SocketAccepted => "socket-accepted",
+            NearbyInboundObservation::EligibleEndpoint => "eligible-endpoint",
+        };
+        let end = match self.end {
+            NearbyLifecycleEnd::GuestWindowNotObserved => "guest-window-not-observed",
+            NearbyLifecycleEnd::LinkUnavailable => "link-unavailable",
+            NearbyLifecycleEnd::ListenerRefused => "listener-refused",
+            NearbyLifecycleEnd::DiscoverySetupRefused => "discovery-setup-refused",
+            NearbyLifecycleEnd::DiscoveryFailed => "discovery-failed",
+            NearbyLifecycleEnd::DiscoveryExpired => "discovery-expired",
+            NearbyLifecycleEnd::VisibilityEnded => "visibility-ended",
+            NearbyLifecycleEnd::InboundAcceptFailed => "inbound-accept-failed",
+            NearbyLifecycleEnd::ReverseConnectFailed => "reverse-connect-failed",
+            NearbyLifecycleEnd::IncomingHandoff => "incoming-handoff",
+            NearbyLifecycleEnd::ReverseHandoff => "reverse-handoff",
+            NearbyLifecycleEnd::OtherFailure => "other-failure",
+        };
+        format!(
+            "opendrop-nearby-status-v1\nwindow={}\nlistener={}\nbroadcast_submit={}\ninbound={inbound}\nend={end}\n",
+            observed(self.window_observed),
+            observed(self.listener_verified),
+            observed(self.broadcast_submitted)
+        )
+    }
+}
+
+/// A diagnostic is optional if either descriptor no longer proves custody.
+fn directories_proven_distinct(first: &File, second: &File) -> bool {
+    match (first.metadata(), second.metadata()) {
+        (Ok(a), Ok(b)) if a.is_dir() && b.is_dir() => (a.dev(), a.ino()) != (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+struct NearbyStatusRoot {
+    directory: File,
+    suppressed: AtomicBool,
+}
+
 struct OwnedDirectories {
+    nearby_status_root: Option<Arc<NearbyStatusRoot>>,
     stage: File,
     destination: File,
 }
@@ -112,6 +197,14 @@ impl LinuxReceiverStorage {
     pub fn open_private(
         owner_private_root: &Path,
         owner_destination_directory: &Path,
+    ) -> Result<Self, Error> {
+        Self::open_private_for_session(owner_private_root, owner_destination_directory, false)
+    }
+
+    pub fn open_private_for_session(
+        owner_private_root: &Path,
+        owner_destination_directory: &Path,
+        record_one_time_nearby_status: bool,
     ) -> Result<Self, Error> {
         let root = open_owner_directory(owner_private_root, true)?;
         let destination = open_owner_directory(owner_destination_directory, false)?;
@@ -134,10 +227,68 @@ impl LinuxReceiverStorage {
         // cleanup while another is actively staging. Held by Arc until the
         // last local storage handle is dropped; never wait for an old owner.
         flock(&stage, FlockOperation::NonBlockingLockExclusive).map_err(io)?;
+        let nearby_status_root = record_one_time_nearby_status.then(|| {
+            let suppressed = !directories_proven_distinct(&root, &destination);
+            Arc::new(NearbyStatusRoot {
+                directory: root,
+                suppressed: AtomicBool::new(suppressed),
+            })
+        });
         Ok(Self {
-            directories: Arc::new(OwnedDirectories { stage, destination }),
+            directories: Arc::new(OwnedDirectories {
+                nearby_status_root,
+                stage,
+                destination,
+            }),
             destination_label: Arc::new(owner_destination_directory.to_owned()),
         })
+    }
+
+    /// Observe the descriptor from a genuine local owner grant, not its path.
+    /// Once the private root is an approved delivery destination, no clone
+    /// (including the original close writer) may place a diagnostic there.
+    pub fn observe_one_time_nearby_destination(&self, pinned: &File) {
+        if let Some(status) = self.directories.nearby_status_root.as_deref() {
+            if !directories_proven_distinct(&status.directory, pinned) {
+                status.suppressed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Write only a fixed categorical local diagnostic, separate from transfer
+    /// state. An absent or partial record is not evidence about reachability.
+    pub fn record_one_time_nearby_status(
+        &self,
+        receipt: &NearbyLifecycleReceipt,
+    ) -> Result<(), Error> {
+        let status = self
+            .directories
+            .nearby_status_root
+            .as_deref()
+            .ok_or(Error::Unauthorized)?;
+        if status.suppressed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let root = &status.directory;
+        verified_dir(root, true)?;
+        let fd = openat(
+            root,
+            NEARBY_STATUS_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(STAGE_FILE_MODE),
+        )
+        .map_err(io)?;
+        let mut file = File::from(fd);
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o777 != STAGE_FILE_MODE
+        {
+            return Err(Error::Unauthorized);
+        }
+        file.write_all(receipt.encode().as_bytes())?;
+        Ok(())
     }
 
     /// This path is DISPLAY-ONLY; all actual publication uses the pinned,
@@ -158,6 +309,7 @@ impl LinuxReceiverStorage {
         let destination = pinned.try_clone()?;
         Ok(Self {
             directories: Arc::new(OwnedDirectories {
+                nearby_status_root: self.directories.nearby_status_root.clone(),
                 stage: self.directories.stage.try_clone()?,
                 destination,
             }),
@@ -477,6 +629,149 @@ mod tests {
         assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
         root
+    }
+
+    #[test]
+    fn one_time_status_is_disabled_for_ordinary_storage() {
+        let root = private_stage_root();
+        let dest = private_stage_root();
+        let storage = LinuxReceiverStorage::open_private(root.path(), dest.path()).unwrap();
+        assert!(storage
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .is_err());
+        assert!(!root.path().join(NEARBY_STATUS_FILE).exists());
+        assert!(!dest.path().join(NEARBY_STATUS_FILE).exists());
+    }
+
+    #[test]
+    fn one_time_status_uses_original_private_root_and_never_clobbers() {
+        let parent = private_stage_root();
+        let dest = private_stage_root();
+        let root = parent.path().join("original");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let storage =
+            LinuxReceiverStorage::open_private_for_session(&root, dest.path(), true).unwrap();
+        let moved = parent.path().join("pinned");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let status = NearbyLifecycleReceipt {
+            window_observed: true,
+            listener_verified: true,
+            broadcast_submitted: true,
+            inbound: NearbyInboundObservation::NotObserved,
+            end: NearbyLifecycleEnd::DiscoveryExpired,
+        };
+        storage.record_one_time_nearby_status(&status).unwrap();
+        let report = moved.join(NEARBY_STATUS_FILE);
+        let expected = concat!(
+            "opendrop-nearby-status-v1\n",
+            "window=observed\nlistener=observed\nbroadcast_submit=observed\n",
+            "inbound=not-observed\nend=discovery-expired\n",
+        );
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), expected);
+        assert_eq!(
+            report.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!root.join(NEARBY_STATUS_FILE).exists());
+        assert!(!dest.path().join(NEARBY_STATUS_FILE).exists());
+        assert!(std::fs::read_dir(moved.join(STAGE_DIRECTORY))
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(storage
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .is_err());
+        assert_eq!(std::fs::read_to_string(report).unwrap(), expected);
+    }
+
+    #[test]
+    fn one_time_status_suppresses_startup_alias_without_rejecting_storage() {
+        let root = private_stage_root();
+        let storage =
+            LinuxReceiverStorage::open_private_for_session(root.path(), root.path(), true)
+                .expect("an optional diagnostic cannot invalidate a delivery destination");
+        assert_eq!(storage.owner_destination_display(), root.path());
+        storage
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .unwrap();
+        assert!(!root.path().join(NEARBY_STATUS_FILE).exists());
+        assert!(root.path().join(STAGE_DIRECTORY).is_dir());
+    }
+
+    #[test]
+    fn one_time_status_later_descriptor_alias_suppresses_the_original_close_writer() {
+        let parent = private_stage_root();
+        let dest = private_stage_root();
+        let root = parent.path().join("original");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let close_writer =
+            LinuxReceiverStorage::open_private_for_session(&root, dest.path(), true).unwrap();
+        let shared = close_writer.clone();
+        let renamed = parent.path().join("owner-selected-name");
+        std::fs::rename(&root, &renamed).unwrap();
+        let pinned = open_owner_directory(&renamed, false).unwrap();
+
+        // The runtime observes the same exact pinned descriptor supplied by
+        // the real owner grant before invoking the transfer path.
+        shared.observe_one_time_nearby_destination(&pinned);
+        let new_destination = shared
+            .with_pinned_owner_destination(&renamed, &pinned)
+            .unwrap();
+        assert_eq!(new_destination.owner_destination_display(), renamed);
+        // A later unrelated inspection does not un-suppress the original owner.
+        close_writer.observe_one_time_nearby_destination(close_writer.pinned_destination());
+        close_writer
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .unwrap();
+        new_destination
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .unwrap();
+        assert!(!renamed.join(NEARBY_STATUS_FILE).exists());
+        assert!(!dest.path().join(NEARBY_STATUS_FILE).exists());
+    }
+
+    #[test]
+    fn one_time_status_distinct_later_destination_stays_out_of_delivery_directory() {
+        let root = private_stage_root();
+        let original = private_stage_root();
+        let selected = private_stage_root();
+        let storage =
+            LinuxReceiverStorage::open_private_for_session(root.path(), original.path(), true)
+                .unwrap();
+        let pinned = open_owner_directory(selected.path(), false).unwrap();
+        storage.observe_one_time_nearby_destination(&pinned);
+        let replacement = storage
+            .with_pinned_owner_destination(selected.path(), &pinned)
+            .unwrap();
+        assert_eq!(replacement.owner_destination_display(), selected.path());
+        storage
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .unwrap();
+        assert!(root.path().join(NEARBY_STATUS_FILE).is_file());
+        assert!(!original.path().join(NEARBY_STATUS_FILE).exists());
+        assert!(!selected.path().join(NEARBY_STATUS_FILE).exists());
+    }
+
+    #[test]
+    fn one_time_status_never_follows_a_preexisting_symlink() {
+        let root = private_stage_root();
+        let dest = private_stage_root();
+        let existing = dest.path().join("unrelated");
+        std::fs::write(&existing, "unchanged").unwrap();
+        let report = root.path().join(NEARBY_STATUS_FILE);
+        std::os::unix::fs::symlink(&existing, &report).unwrap();
+        let storage =
+            LinuxReceiverStorage::open_private_for_session(root.path(), dest.path(), true).unwrap();
+        assert!(storage
+            .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
+            .is_err());
+        assert!(report.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "unchanged");
     }
 
     #[test]

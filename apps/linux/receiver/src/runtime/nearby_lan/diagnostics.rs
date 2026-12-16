@@ -1,5 +1,6 @@
 //! Owner-visible discovery feedback only. The counters never identify a peer or
 //! decide whether any connection, trust decision or transfer may proceed.
+use opendrop_linux_receiver::storage::NearbyLifecycleEnd;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{
@@ -183,6 +184,36 @@ pub fn diagnostic_error(
     io::Error::new(kind, NearbyDiagnosticError { code, counts })
 }
 
+/// Typed terminal reason, independent of what a Qt window managed to show.
+pub fn lifecycle_end(error: &io::Error) -> NearbyLifecycleEnd {
+    let Some(diagnostic) = error
+        .get_ref()
+        .and_then(|reason| reason.downcast_ref::<NearbyDiagnosticError>())
+    else {
+        return NearbyLifecycleEnd::OtherFailure;
+    };
+    match diagnostic.code {
+        NearbyFailure::NoPrivateLink | NearbyFailure::LinkChanged => {
+            NearbyLifecycleEnd::LinkUnavailable
+        }
+        NearbyFailure::TcpListenerBind => NearbyLifecycleEnd::ListenerRefused,
+        NearbyFailure::UdpSocketBind | NearbyFailure::UdpDeviceBind => {
+            NearbyLifecycleEnd::DiscoverySetupRefused
+        }
+        NearbyFailure::UdpSend | NearbyFailure::UdpReceive | NearbyFailure::TooManyPackets => {
+            NearbyLifecycleEnd::DiscoveryFailed
+        }
+        NearbyFailure::NoPackets
+        | NearbyFailure::OnlyLocalSource
+        | NearbyFailure::RejectedPackets
+        | NearbyFailure::WrongRole
+        | NearbyFailure::NoPermittedCandidate => NearbyLifecycleEnd::DiscoveryExpired,
+        NearbyFailure::Cancelled => NearbyLifecycleEnd::VisibilityEnded,
+        NearbyFailure::TcpAcceptDescriptorLimit => NearbyLifecycleEnd::InboundAcceptFailed,
+        NearbyFailure::TcpConnect => NearbyLifecycleEnd::ReverseConnectFailed,
+    }
+}
+
 /// Safe, capped local owner Qt status. This contains no network endpoint,
 /// identity, file metadata or untrusted packet bytes.
 pub fn safe_ui_diagnostic(error: &io::Error) -> Option<String> {
@@ -203,6 +234,36 @@ pub fn safe_ui_diagnostic(error: &io::Error) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_terminal_categories_are_typed_not_guessed_from_error_text() {
+        let stats = NearbyCounts::default();
+        let typed = |reason| diagnostic_error(reason, stats, io::ErrorKind::Other);
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::TcpListenerBind)),
+            NearbyLifecycleEnd::ListenerRefused
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::UdpDeviceBind)),
+            NearbyLifecycleEnd::DiscoverySetupRefused
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::NoPackets)),
+            NearbyLifecycleEnd::DiscoveryExpired
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::Cancelled)),
+            NearbyLifecycleEnd::VisibilityEnded
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::TcpAcceptDescriptorLimit)),
+            NearbyLifecycleEnd::InboundAcceptFailed
+        );
+        assert_eq!(
+            lifecycle_end(&io::Error::other("listener refused private details")),
+            NearbyLifecycleEnd::OtherFailure
+        );
+    }
 
     #[test]
     fn nearby_notice_uses_the_search_budget_without_claiming_a_listener() {
