@@ -41,6 +41,7 @@ class ShareIngressActivity : Activity() {
         NearbyLocalDiscovery(this, candidate, unavailable)
     }
     private var nearbyRetryAvailable = false
+    private var needsExplicitNearbySearch = false
     private val nearby = NearbyRecipients()
     private val nearbyHandler = Handler(Looper.getMainLooper())
     private val nearbyPresence = NearbyPresenceTicker(
@@ -175,6 +176,8 @@ class ShareIngressActivity : Activity() {
     private fun retryNearbySearch() {
         if (!foreground || !canChooseRecipient() || !nearbyRetryAvailable || discovery != null) return
         setNearbyRetry(false)
+        needsExplicitNearbySearch = false
+        send.isEnabled = sources.isNotEmpty()
         // Old route and receipt chooser clicks may already be queued. No old
         // selection grants consent or authority to a newly discovered route.
         invalidateRecipientInput()
@@ -192,6 +195,11 @@ class ShareIngressActivity : Activity() {
 
     private fun startDiscovery() {
         if (!foreground || discovery != null || sending || isFinishing || isDestroyed) return
+        if (needsExplicitNearbySearch) {
+            updateDiscoveryStatus("Check that the other device is still receiving, then tap Search again. Searching does not send the file.")
+            setNearbyRetry(true)
+            return
+        }
         setNearbyRetry(false)
         val scan = nearby.start()
         nearbyPresence.start(scan)
@@ -219,7 +227,7 @@ class ShareIngressActivity : Activity() {
     }
 
     private fun chooseRecipient(recoveryId: String?) {
-        if (!canChooseRecipient()) return
+        if (!canChooseRecipient() || (recoveryId == null && needsExplicitNearbySearch)) return
         val candidates = nearby.choices(SystemClock.elapsedRealtime())
         val route = RecipientChoice.Route(recoveryId, candidates.firstOrNull()?.scan)
         recipientChoices.begin(route)
@@ -227,10 +235,13 @@ class ShareIngressActivity : Activity() {
             // Only offer the existing-hotspot fallback. A candidate address
             // neither proves hotspot ownership nor authenticates the receiver.
             val title = if (recoveryId == null) "Share privately nearby" else "Recover result nearby"
+            val lanMessage = if (needsExplicitNearbySearch)
+                "Nearby search is paused. Cancel here, then tap Search again to look for a LAN receiver."
+            else "No LAN receiver found."
             showChoice(route, AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(
-                    "No LAN receiver found. If this phone is already hosting a Wi-Fi hotspot, " +
+                    "$lanMessage If this phone is already hosting a Wi-Fi hotspot, " +
                         "OpenDrop can look for a local address and briefly wait for a receiver. " +
                         "It cannot confirm or turn on your hotspot. " +
                         "Verify the ten-digit code on BOTH devices before sharing."
@@ -349,6 +360,9 @@ class ShareIngressActivity : Activity() {
             updateStatus("No permitted local OpenDrop recipient was discovered.")
             return
         }
+        // Only a new action that passed the route and original chooser guards
+        // owns the status now. Merely opening or cancelling Recover does not.
+        needsExplicitNearbySearch = false
         stopDiscovery()
         recoveryNotice.visibility = View.GONE
         val token = nearbyStatus.resetForOwnerAttempt(selectedRecoveryId)
@@ -356,7 +370,7 @@ class ShareIngressActivity : Activity() {
             val message = if (code == NearbyDiagnostic.HotspotBeaconSent)
                 "${code.label} (bounded count: $count)"
             else code.label
-            if (nearbyStatus.acceptForOwner(token, message, code.terminalFailure)) renderStatus()
+            if (nearbyStatus.acceptDiagnosticForOwner(token, code, message)) renderStatus()
         }
         bridge = localBridge
         if (recovery) recoveryQuery.arm(route)
@@ -415,11 +429,12 @@ class ShareIngressActivity : Activity() {
                 localBridge.cancel()
                 runOnUiThread {
                     if (bridge !== localBridge) return@runOnUiThread
+                    if (!reverseTcp && nearbyStatus.needsFreshSearchAfter(token)) needsExplicitNearbySearch = true
                     nearbyStatus.retire(token)
                     bridge = null
                     sending = false
                     if (!isDestroyed) {
-                        send.isEnabled = sources.isNotEmpty()
+                        send.isEnabled = sources.isNotEmpty() && !needsExplicitNearbySearch
                         recover.isEnabled = true
                     }
                     startDiscovery()

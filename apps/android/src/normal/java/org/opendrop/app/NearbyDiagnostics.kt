@@ -106,6 +106,8 @@ internal class NearbyStatusPolicy {
     private var stopMessageShown = false
     private var nativeFinal = false
     private var confirmedFiles = 0
+    private var observedLanConnectFailure = false
+    private var singleFileNeedsFreshSearch = false
 
     // A later failed lookup cannot undo an authenticated delivery. Retain the
     // prior warning only while explicitly checking that exact ID in this Activity.
@@ -122,6 +124,8 @@ internal class NearbyStatusPolicy {
         stopMessageShown = false
         nativeFinal = false
         confirmedFiles = 0
+        observedLanConnectFailure = false
+        singleFileNeedsFreshSearch = false
         return Any().also { owner = it }
     }
 
@@ -131,6 +135,20 @@ internal class NearbyStatusPolicy {
 
     @Synchronized fun acceptForOwner(token: Any, message: String, terminalEvent: Boolean): Boolean =
         token === owner && accept(message, terminalEvent)
+
+    @Synchronized fun acceptDiagnosticForOwner(token: Any, code: NearbyDiagnostic, message: String): Boolean {
+        if (!acceptForOwner(token, message, code.terminalFailure)) return false
+        observedLanConnectFailure = when (code) {
+            NearbyDiagnostic.LanConnectTimedOut, NearbyDiagnostic.LanConnectFailed,
+            NearbyDiagnostic.LanConnectRefused, NearbyDiagnostic.LanConnectUnreachable -> true
+            else -> false
+        }
+        return true
+    }
+
+    /** A retry affordance only, not permission to re-send a file or recover a receipt. */
+    @Synchronized fun needsFreshSearchAfter(token: Any): Boolean =
+        token === owner && singleFileNeedsFreshSearch && !stopping
 
     /** Discovery can restart without a new transfer or permission to replace its result. */
     @Synchronized fun setDiscovery(message: String) {
@@ -174,6 +192,8 @@ internal class NearbyStatusPolicy {
                 return proceed
             }
             is GuestReceiptResult.Unconfirmed -> {
+                singleFileNeedsFreshSearch = observedLanConnectFailure && !result.pending &&
+                    !stopping && recoveringId == null && position == 1 && total == 1
                 // Keep an actual transport diagnostic unless the engine has more
                 // specific receipt uncertainty or is settling a provisional stop.
                 if (!terminal || stopMessageShown || result.pending) last = result.message
