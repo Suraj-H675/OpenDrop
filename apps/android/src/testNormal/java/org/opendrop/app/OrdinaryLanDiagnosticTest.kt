@@ -160,9 +160,26 @@ class OrdinaryLanDiagnosticTest {
         assertFalse(status.needsFreshSearchAfter(next))
     }
 
-    @Test fun onlyTypedConnectFailuresForOneNewFileOfferAnExplicitFreshSearch() {
+    @Test fun aChangedOriginalLanRequiresExplicitSearchAfterTheAttemptEnds() {
+        val status = NearbyStatusPolicy()
+        val owner = status.resetForOwnerAttempt()
+        val changed = NearbyDiagnostic.LanSelectionChanged
+        assertTrue(status.acceptDiagnosticForOwner(owner, changed, changed.label))
+        assertFalse(status.needsFreshSearchAfter(owner))
+        assertFalse(status.recordResult(owner, GuestReceiptResult.parse("ERROR", null), 1, 1))
+        assertEquals(changed.label, status.current())
+        assertTrue("Retire the old choice and wait for Search again.", status.needsFreshSearchAfter(owner))
+
+        // The UI captures this flag for the original attempt before retiring its token.
+        status.retire(owner)
+        assertFalse(status.needsFreshSearchAfter(owner))
+        assertFalse(status.needsFreshSearchAfter(status.resetForOwnerAttempt()))
+    }
+
+    @Test fun onlyTypedConnectOrChangedSelectionForOneNewFileOfferExplicitSearch() {
         val status = NearbyStatusPolicy()
         val failureReasons = setOf(
+            NearbyDiagnostic.LanSelectionChanged,
             NearbyDiagnostic.LanConnectUnreachable, NearbyDiagnostic.LanConnectFailed,
             NearbyDiagnostic.LanConnectRefused, NearbyDiagnostic.LanConnectTimedOut,
         )
@@ -181,20 +198,21 @@ class OrdinaryLanDiagnosticTest {
 
     @Test fun noRetryGuidanceForRecoveryMultifilePendingReceiptOrOwnerStop() {
         val status = NearbyStatusPolicy()
-        val unreachable = NearbyDiagnostic.LanConnectUnreachable
-        fun fail(recoveryId: String?, position: Int, total: Int, reply: String, stopped: Boolean = false): Boolean {
-            val owner = status.resetForOwnerAttempt(recoveryId)
-            assertTrue(status.acceptDiagnosticForOwner(owner, unreachable, unreachable.label))
-            if (stopped) status.requestStop()
-            assertFalse(status.recordResult(owner, GuestReceiptResult.parse(reply, recoveryId), position, total))
-            return status.needsFreshSearchAfter(owner)
+        for (reason in listOf(NearbyDiagnostic.LanConnectUnreachable, NearbyDiagnostic.LanSelectionChanged)) {
+            fun fail(recoveryId: String?, position: Int, total: Int, reply: String, stopped: Boolean = false): Boolean {
+                val owner = status.resetForOwnerAttempt(recoveryId)
+                assertTrue(status.acceptDiagnosticForOwner(owner, reason, reason.label))
+                if (stopped) status.requestStop()
+                assertFalse(status.recordResult(owner, GuestReceiptResult.parse(reply, recoveryId), position, total))
+                return status.needsFreshSearchAfter(owner)
+            }
+            assertFalse(fail("0123456789abcdef0123456789abcdef", 1, 1, "ERROR"))
+            assertFalse(fail(null, 1, 2, "ERROR"))
+            assertFalse(fail(null, 2, 2, "ERROR"))
+            assertFalse(fail(null, 1, 1, "PENDING"))
+            assertTrue(status.current().contains("do not resend"))
+            assertFalse(fail(null, 1, 1, "CANCELLED", stopped = true))
         }
-        assertFalse(fail("0123456789abcdef0123456789abcdef", 1, 1, "ERROR"))
-        assertFalse(fail(null, 1, 2, "ERROR"))
-        assertFalse(fail(null, 2, 2, "ERROR"))
-        assertFalse(fail(null, 1, 1, "PENDING"))
-        assertTrue(status.current().contains("do not resend"))
-        assertFalse(fail(null, 1, 1, "CANCELLED", stopped = true))
     }
 
     @Test fun aLaterRecoveryOwnsItsResultWithoutInheritingThePriorSendFailure() {

@@ -106,7 +106,7 @@ internal class NearbyStatusPolicy {
     private var stopMessageShown = false
     private var nativeFinal = false
     private var confirmedFiles = 0
-    private var observedLanConnectFailure = false
+    private var observedLanFailureRequiringFreshSearch = false
     private var singleFileNeedsFreshSearch = false
 
     // A later failed lookup cannot undo an authenticated delivery. Retain the
@@ -124,7 +124,7 @@ internal class NearbyStatusPolicy {
         stopMessageShown = false
         nativeFinal = false
         confirmedFiles = 0
-        observedLanConnectFailure = false
+        observedLanFailureRequiringFreshSearch = false
         singleFileNeedsFreshSearch = false
         return Any().also { owner = it }
     }
@@ -138,7 +138,9 @@ internal class NearbyStatusPolicy {
 
     @Synchronized fun acceptDiagnosticForOwner(token: Any, code: NearbyDiagnostic, message: String): Boolean {
         if (!acceptForOwner(token, message, code.terminalFailure)) return false
-        observedLanConnectFailure = when (code) {
+        observedLanFailureRequiringFreshSearch = when (code) {
+            // The original observed Network can no longer authorize this selection.
+            NearbyDiagnostic.LanSelectionChanged,
             NearbyDiagnostic.LanConnectTimedOut, NearbyDiagnostic.LanConnectFailed,
             NearbyDiagnostic.LanConnectRefused, NearbyDiagnostic.LanConnectUnreachable -> true
             else -> false
@@ -192,7 +194,7 @@ internal class NearbyStatusPolicy {
                 return proceed
             }
             is GuestReceiptResult.Unconfirmed -> {
-                singleFileNeedsFreshSearch = observedLanConnectFailure && !result.pending &&
+                singleFileNeedsFreshSearch = observedLanFailureRequiringFreshSearch && !result.pending &&
                     !stopping && recoveringId == null && position == 1 && total == 1
                 // Keep an actual transport diagnostic unless the engine has more
                 // specific receipt uncertainty or is settling a provisional stop.
