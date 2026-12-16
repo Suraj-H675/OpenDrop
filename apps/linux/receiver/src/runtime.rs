@@ -53,9 +53,13 @@ extern "C" {
     fn opendrop_qt_foreground_stop_requested() -> i32;
     fn opendrop_qt_foreground_poll();
     fn opendrop_qt_foreground_status(message: *const std::ffi::c_char);
+    fn opendrop_qt_nearby_guest_idle(disclosure: *const std::ffi::c_char);
     fn opendrop_qt_foreground_shutdown();
     fn opendrop_qt_guest_visibility_available(available: i32);
 }
+
+const ONE_TIME_GUEST_DISCLOSURE: &[u8] =
+    b"One-time verified guest: no trusted pairing or recovery after identity loss.\0";
 
 fn display(message: &'static [u8]) {
     // Every caller supplies a hardcoded, NUL-terminated display string.
@@ -87,6 +91,10 @@ impl QtForeground {
     }
     fn guest_available(&self, available: bool) {
         unsafe { opendrop_qt_guest_visibility_available(i32::from(available)) };
+    }
+    fn nearby_guest_idle(&self, disclosure: Option<&'static [u8]>) {
+        let message = disclosure.map_or(std::ptr::null(), |text| text.as_ptr().cast());
+        unsafe { opendrop_qt_nearby_guest_idle(message) };
     }
 }
 impl Drop for QtForeground {
@@ -499,8 +507,14 @@ pub fn run() -> Result<(), &'static str> {
     // Uncertain CommitIntent and unidentified inventory remain untouched.
     // Never auto-republish, fabricate a receipt or silently delete them.
     foreground.guest_available(guest.is_some());
-    if settings.guest_ephemeral_once {
-        display(b"One-time verified guest: no trusted pairing or recovery after identity loss.\0");
+    let disclosure = settings
+        .guest_ephemeral_once
+        .then_some(ONE_TIME_GUEST_DISCLOSURE);
+    if let Some(disclosure) = disclosure {
+        display(disclosure);
+    }
+    if settings.nearby && guest.is_some() {
+        foreground.nearby_guest_idle(disclosure);
     }
     if recovery.preserved_unresolved_intent != 0
         || recovery.preserved_unverifiable_destination != 0
@@ -848,9 +862,6 @@ fn serve_one_automatically_discovered_guest(
     let Some(guest) = guest else {
         return;
     };
-    let _ = ui.try_send(UiEvent::Status(
-        b"Choose Everyone to receive one nearby verified share.\0",
-    ));
     let visibility = loop {
         if !running.load(Ordering::Acquire) {
             return;

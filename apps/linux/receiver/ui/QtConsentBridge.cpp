@@ -137,6 +137,13 @@ bool outgoingOwnerLive() {
         now->uid == outgoingOwner->uid && now->seat == outgoingOwner->seat && outgoingUnlocked();
 }
 
+QString nearbyGuestIdleText(const QString &buttonLabel, const QString &disclosure) {
+    const auto hint =
+        QStringLiteral("Select “%1” to receive one nearby share. Every file still needs approval.")
+            .arg(buttonLabel);
+    return disclosure.isEmpty() ? hint : disclosure + QStringLiteral("\n") + hint;
+}
+
 void updateGuestVisibilityControls(bool available) {
     auto *app = qobject_cast<QApplication *>(QCoreApplication::instance());
     if (!app || QThread::currentThread() != app->thread()) {
@@ -297,6 +304,19 @@ extern "C" void opendrop_qt_foreground_poll() noexcept {
         }
     } catch (...) {
         foregroundStop.store(true, std::memory_order_release);
+    }
+}
+
+extern "C" void opendrop_qt_nearby_guest_idle(const char *disclosure) noexcept {
+    try {
+        if (foregroundStatus && foregroundApp && guestVisibilityButton &&
+            QThread::currentThread() == foregroundApp->thread() &&
+            guestVisibilityButton->isEnabled()) {
+            foregroundStatus->setText(nearbyGuestIdleText(
+                guestVisibilityButton->text(), disclosure ? QString::fromUtf8(disclosure) : QString()));
+        }
+    } catch (...) {
+        // The existing one-time disclosure and owner controls remain unchanged.
     }
 }
 
