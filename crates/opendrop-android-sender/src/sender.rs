@@ -161,6 +161,19 @@ fn read_frame<T: Read + Write>(
     .map_err(wire_error)
 }
 
+// This part of the authenticated dialogue can report an exact refusal, but
+// a generic failure or cancel does not prove the recipient chose Decline.
+fn credential_for_exact_offer(
+    response: Control,
+    offered: &TransferId,
+) -> Result<wire::WireRecoveryCredential> {
+    match response {
+        Control::GuestReady(id, token) if &id == offered => Ok(token),
+        Control::Decline(id) if &id == offered => Err(SendError::Rejected),
+        _ => Err(SendError::Protocol("unexpected ready response")),
+    }
+}
+
 // Before entering the End operation a stopped attempt is known not to
 // have sent End. Once attempted, a short write or failed flush cannot prove
 // whether the receiver got the frame; only exact receipt recovery is safe.
@@ -525,13 +538,11 @@ impl<T: Read + Write> AuthenticatedSender<T> {
             Control::Offer(offered.file_offer().clone()),
             active,
         )?;
-        let credential = match read_frame(&mut self.tls, active, OFFER_CONSENT_LIMIT)? {
-            Frame::Control(Control::GuestReady(id, token)) if id == *offered.id() => token,
-            Frame::Control(Control::Decline(_) | Control::Cancel(_) | Control::Failure(_)) => {
-                return Err(SendError::Rejected)
-            }
-            _ => return Err(SendError::Protocol("unexpected ready response")),
+        let Frame::Control(response) = read_frame(&mut self.tls, active, OFFER_CONSENT_LIMIT)?
+        else {
+            return Err(SendError::Protocol("unexpected ready response"));
         };
+        let credential = credential_for_exact_offer(response, offered.id())?;
         let recovery = crate::recovery::PendingRecovery::new(
             offered.file_offer().clone(),
             self.verified.logical_sender_spki(),
@@ -596,6 +607,52 @@ impl<T: Read + Write> AuthenticatedSender<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offer_test_id(digit: char) -> TransferId {
+        TransferId::parse(&digit.to_string().repeat(32)).unwrap()
+    }
+
+    fn assert_unexpected_ready(response: Control, offered: &TransferId) {
+        assert!(matches!(
+            credential_for_exact_offer(response, offered),
+            Err(SendError::Protocol("unexpected ready response"))
+        ));
+    }
+
+    #[test]
+    fn exact_decline_is_rejected_but_decline_for_another_offer_is_not() {
+        let offer = offer_test_id('a');
+        assert!(matches!(
+            credential_for_exact_offer(Control::Decline(offer.clone()), &offer),
+            Err(SendError::Rejected)
+        ));
+        assert_unexpected_ready(Control::Decline(offer_test_id('b')), &offer);
+    }
+
+    #[test]
+    fn cancel_and_failure_do_not_claim_an_explicit_recipient_decline() {
+        let offer = offer_test_id('a');
+        for id in [offer.clone(), offer_test_id('b')] {
+            assert_unexpected_ready(Control::Cancel(id.clone()), &offer);
+            assert_unexpected_ready(Control::Failure(id), &offer);
+        }
+    }
+
+    #[test]
+    fn only_guest_ready_for_the_exact_offer_yields_a_recovery_credential() {
+        let offer = offer_test_id('a');
+        let credential = wire::WireRecoveryCredential::from_authenticated_bytes([1; 32]).unwrap();
+        assert_eq!(
+            credential_for_exact_offer(
+                Control::GuestReady(offer.clone(), credential.clone()),
+                &offer,
+            )
+            .unwrap(),
+            credential
+        );
+        assert_unexpected_ready(Control::GuestReady(offer_test_id('b'), credential), &offer);
+        assert_unexpected_ready(Control::Ready(offer.clone()), &offer);
+    }
 
     #[test]
     fn uri_source_unknown_size_hashes_exact_bytes_without_buffering_whole_file() {
