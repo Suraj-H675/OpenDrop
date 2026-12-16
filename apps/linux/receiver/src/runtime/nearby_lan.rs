@@ -167,6 +167,26 @@ pub(super) fn directed_broadcast(link: &LocalLink) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(link.source) | !mask)
 }
 
+/// The beacon's UDP source is the peer's TCP destination. Keep a separate,
+/// source-bound transmitter: the device-bound wildcard receiver still needs
+/// to hear directed broadcast, but does not promise one outgoing source IP.
+fn prepare_beacon_sender<S>(
+    link: &LocalLink,
+    stats: NearbyCounts,
+    bind_source: impl FnOnce(SocketAddrV4) -> io::Result<S>,
+    bind_device: impl FnOnce(&S, &LocalLink) -> io::Result<()>,
+    enable_broadcast: impl FnOnce(&S) -> io::Result<()>,
+) -> io::Result<S> {
+    let source = SocketAddrV4::new(link.source, 0);
+    let sender = bind_source(source)
+        .map_err(|error| diagnostic_error(NearbyFailure::UdpSocketBind, stats, error.kind()))?;
+    bind_device(&sender, link)
+        .map_err(|error| diagnostic_error(NearbyFailure::UdpDeviceBind, stats, error.kind()))?;
+    enable_broadcast(&sender)
+        .map_err(|error| diagnostic_error(NearbyFailure::UdpSocketBind, stats, error.kind()))?;
+    Ok(sender)
+}
+
 /// Foreground only: owner enables temporary Everyone before this runs. The
 /// same *guest* protocol handler accepts either a normal incoming LAN TCP
 /// connection or a connection Linux initiates to a phone hotspot listener.
@@ -330,10 +350,16 @@ fn wait_on_link(
         .map_err(|e| diagnostic_error(NearbyFailure::UdpSocketBind, stats, e.kind()))?;
     bind_one_interface(&udp, &link)
         .map_err(|e| diagnostic_error(NearbyFailure::UdpDeviceBind, stats, e.kind()))?;
-    udp.set_broadcast(true)
-        .map_err(|e| diagnostic_error(NearbyFailure::UdpSocketBind, stats, e.kind()))?;
     udp.set_read_timeout(Some(Duration::from_millis(80)))
         .map_err(|e| diagnostic_error(NearbyFailure::UdpSocketBind, stats, e.kind()))?;
+    require_discovery_live(live, stats)?;
+    let beacon_sender = prepare_beacon_sender(
+        &link,
+        stats,
+        UdpSocket::bind,
+        bind_one_interface,
+        |sender| sender.set_broadcast(true),
+    )?;
     let beacon = NearbyBeacon::fresh(AdvertisedRole::ReceiverTcpListener)
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "OS CSPRNG for local discovery"))?
         .encode();
@@ -364,7 +390,8 @@ fn wait_on_link(
                     publish(receipt);
                 }
             }
-            udp.send_to(&beacon, broadcast)
+            beacon_sender
+                .send_to(&beacon, broadcast)
                 .map_err(|e| diagnostic_error(NearbyFailure::UdpSend, stats, e.kind()))?;
             next_announcement = Instant::now() + BEACON_INTERVAL;
         }
@@ -506,6 +533,107 @@ mod tests {
         *slot.lock().unwrap() = Some((admission.discovery_window().unwrap(), receipt()));
         drop(lifetime);
         assert!(super::super::take_nearby_listener_status(&admission, &slot).is_none());
+    }
+
+    #[test]
+    fn beacon_sender_uses_selected_ipv4_not_another_address_on_the_device() {
+        let link = LocalLink {
+            interface: "fixture-wifi".into(),
+            source: "10.34.80.134".parse().unwrap(),
+            prefix: 24,
+        };
+        let alternate: Ipv4Addr = "10.34.80.170".parse().unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        // Inert route double: an unspecified bind could use another address
+        // on this device; selecting the device alone would not prevent it.
+        let tx: Ipv4Addr = prepare_beacon_sender(
+            &link,
+            NearbyCounts::default(),
+            |source| {
+                calls.borrow_mut().push("source");
+                assert_eq!(source.port(), 0);
+                Ok(if source.ip().is_unspecified() {
+                    alternate
+                } else {
+                    *source.ip()
+                })
+            },
+            |_, requested_link| {
+                calls.borrow_mut().push("device");
+                assert_eq!(requested_link, &link);
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("broadcast");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(tx, link.source);
+        assert_ne!(tx, alternate);
+        assert_eq!(*calls.borrow(), ["source", "device", "broadcast"]);
+        assert_eq!(
+            directed_broadcast(&link),
+            "10.34.80.255".parse::<Ipv4Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn beacon_sender_binding_failures_stop_before_announcement_and_release_ownership() {
+        use std::cell::Cell;
+        struct FakeSocket<'a>(&'a Cell<usize>);
+        impl Drop for FakeSocket<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let link = LocalLink {
+            interface: "fixture-wifi".into(),
+            source: "10.34.80.134".parse().unwrap(),
+            prefix: 24,
+        };
+        for (fail, expected) in [
+            (1, "UDP discovery socket bind failed"),
+            (2, "UDP Wi-Fi device binding failed"),
+            (3, "UDP discovery socket bind failed"),
+            (4, ""), // success: ownership persists until the worker drops it
+        ] {
+            let step = Cell::new(0);
+            let dropped = Cell::new(0);
+            let check = |phase| {
+                assert_eq!(step.replace(phase) + 1, phase);
+                if phase == fail {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "not for UI",
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
+            let sender = prepare_beacon_sender(
+                &link,
+                NearbyCounts::default(),
+                |_| check(1).map(|()| FakeSocket(&dropped)),
+                |_, _| check(2),
+                |_| check(3),
+            );
+            if fail == 4 {
+                assert_eq!(step.get(), 3);
+                assert_eq!(dropped.get(), 0);
+                drop(sender.unwrap());
+                assert_eq!(dropped.get(), 1);
+            } else {
+                assert_eq!(step.get(), fail);
+                assert_eq!(dropped.get(), usize::from(fail > 1));
+                let error = sender.err().expect("no transmitter on failed setup");
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                let status = safe_ui_diagnostic(&error).unwrap();
+                assert!(status.starts_with(&format!("Nearby: {expected} (")));
+                assert!(!status.contains("not for UI"));
+            }
+        }
     }
 
     #[test]
