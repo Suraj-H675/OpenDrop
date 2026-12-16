@@ -15,7 +15,9 @@ use opendrop_core::nearby::{
     AdvertisedRole, DiscoveryRejection, NearbyBeacon, NearbyCandidate, TcpDirection,
     NEARBY_TCP_PORT, NEARBY_UDP_PORT,
 };
-use opendrop_linux_receiver::storage::{NearbyInboundObservation, NearbyLifecycleReceipt};
+use opendrop_linux_receiver::storage::{
+    NearbyInboundObservation, NearbyLifecycleEnd, NearbyLifecycleReceipt,
+};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io;
@@ -33,7 +35,34 @@ use diagnostics::DIAGNOSTIC_COUNT_LIMIT;
 use diagnostics::{
     diagnostic_error, LocalListenerLifetime, NearbyCounts, NearbyFailure, Observation,
 };
-pub(super) use diagnostics::{lifecycle_end, safe_ui_diagnostic, LocalListenerReceipt};
+pub(super) use diagnostics::{safe_ui_diagnostic, LocalListenerReceipt};
+
+/// Typed terminal reason, independent of what a Qt window managed to show.
+pub(super) fn lifecycle_end(error: &io::Error) -> NearbyLifecycleEnd {
+    let Some(code) = diagnostics::failure_code(error) else {
+        return NearbyLifecycleEnd::OtherFailure;
+    };
+    match code {
+        NearbyFailure::NoPrivateLink | NearbyFailure::LinkChanged => {
+            NearbyLifecycleEnd::LinkUnavailable
+        }
+        NearbyFailure::TcpListenerBind => NearbyLifecycleEnd::ListenerRefused,
+        NearbyFailure::UdpSocketBind | NearbyFailure::UdpDeviceBind => {
+            NearbyLifecycleEnd::DiscoverySetupRefused
+        }
+        NearbyFailure::UdpSend | NearbyFailure::UdpReceive | NearbyFailure::TooManyPackets => {
+            NearbyLifecycleEnd::DiscoveryFailed
+        }
+        NearbyFailure::NoPackets
+        | NearbyFailure::OnlyLocalSource
+        | NearbyFailure::RejectedPackets
+        | NearbyFailure::WrongRole
+        | NearbyFailure::NoPermittedCandidate => NearbyLifecycleEnd::DiscoveryExpired,
+        NearbyFailure::Cancelled => NearbyLifecycleEnd::VisibilityEnded,
+        NearbyFailure::TcpAcceptDescriptorLimit => NearbyLifecycleEnd::InboundAcceptFailed,
+        NearbyFailure::TcpConnect => NearbyLifecycleEnd::ReverseConnectFailed,
+    }
+}
 
 pub(super) fn discovery_window_notice() -> String {
     diagnostics::owner_discovery_notice(SESSION_DISCOVERY_DEADLINE)
@@ -504,6 +533,37 @@ fn wait_on_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_terminal_categories_are_typed_not_guessed_from_error_text() {
+        let stats = NearbyCounts::default();
+        let typed = |reason| diagnostic_error(reason, stats, io::ErrorKind::Other);
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::TcpListenerBind)),
+            NearbyLifecycleEnd::ListenerRefused
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::UdpDeviceBind)),
+            NearbyLifecycleEnd::DiscoverySetupRefused
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::NoPackets)),
+            NearbyLifecycleEnd::DiscoveryExpired
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::Cancelled)),
+            NearbyLifecycleEnd::VisibilityEnded
+        );
+        assert_eq!(
+            lifecycle_end(&typed(NearbyFailure::TcpAcceptDescriptorLimit)),
+            NearbyLifecycleEnd::InboundAcceptFailed
+        );
+        assert_eq!(
+            lifecycle_end(&io::Error::other("listener refused private details")),
+            NearbyLifecycleEnd::OtherFailure
+        );
+    }
+
     #[test]
     fn discovery_revocation_fails_gate_without_stopping_receiver_window() {
         let running = AtomicBool::new(true);
