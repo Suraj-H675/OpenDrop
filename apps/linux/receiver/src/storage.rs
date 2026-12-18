@@ -97,7 +97,7 @@ fn verified_stage_entry(dir: &File, name: &str, dev: u64, ino: u64) -> Result<bo
     Ok(true)
 }
 
-const NEARBY_STATUS_FILE: &str = "nearby-status-v1";
+const NEARBY_STATUS_FILE: &str = "nearby-status-v2";
 
 /// Local transport evidence, never authorization, authenticated peer or receipt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,6 +108,29 @@ pub enum NearbyInboundObservation {
     EligibleEndpoint,
 }
 
+/// Why the existing discovery window completed without a usable candidate.
+/// These are local socket observations, never attribution to a particular peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NearbyDiscoveryExpiry {
+    NoPackets,
+    OnlyLocalSource,
+    RejectedPackets,
+    WrongRole,
+    NoPermittedCandidate,
+}
+
+impl NearbyDiscoveryExpiry {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoPackets => "no-packets",
+            Self::OnlyLocalSource => "only-local-source",
+            Self::RejectedPackets => "rejected-packets",
+            Self::WrongRole => "wrong-role",
+            Self::NoPermittedCandidate => "no-permitted-candidate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NearbyLifecycleEnd {
     #[default]
@@ -116,7 +139,7 @@ pub enum NearbyLifecycleEnd {
     ListenerRefused,
     DiscoverySetupRefused,
     DiscoveryFailed,
-    DiscoveryExpired,
+    DiscoveryExpired(NearbyDiscoveryExpiry),
     VisibilityEnded,
     InboundAcceptFailed,
     ReverseConnectFailed,
@@ -148,7 +171,7 @@ impl NearbyLifecycleReceipt {
             NearbyLifecycleEnd::ListenerRefused => "listener-refused",
             NearbyLifecycleEnd::DiscoverySetupRefused => "discovery-setup-refused",
             NearbyLifecycleEnd::DiscoveryFailed => "discovery-failed",
-            NearbyLifecycleEnd::DiscoveryExpired => "discovery-expired",
+            NearbyLifecycleEnd::DiscoveryExpired(_) => "discovery-expired",
             NearbyLifecycleEnd::VisibilityEnded => "visibility-ended",
             NearbyLifecycleEnd::InboundAcceptFailed => "inbound-accept-failed",
             NearbyLifecycleEnd::ReverseConnectFailed => "reverse-connect-failed",
@@ -156,8 +179,12 @@ impl NearbyLifecycleReceipt {
             NearbyLifecycleEnd::ReverseHandoff => "reverse-handoff",
             NearbyLifecycleEnd::OtherFailure => "other-failure",
         };
+        let expiry = match self.end {
+            NearbyLifecycleEnd::DiscoveryExpired(reason) => reason.label(),
+            _ => "not-applicable",
+        };
         format!(
-            "opendrop-nearby-status-v1\nwindow={}\nlistener={}\nbroadcast_submit={}\ninbound={inbound}\nend={end}\n",
+            "opendrop-nearby-status-v2\nwindow={}\nlistener={}\nbroadcast_submit={}\ninbound={inbound}\nend={end}\nexpiry={expiry}\n",
             observed(self.window_observed),
             observed(self.listener_verified),
             observed(self.broadcast_submitted)
@@ -662,14 +689,14 @@ mod tests {
             listener_verified: true,
             broadcast_submitted: true,
             inbound: NearbyInboundObservation::NotObserved,
-            end: NearbyLifecycleEnd::DiscoveryExpired,
+            end: NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::OnlyLocalSource),
         };
         storage.record_one_time_nearby_status(&status).unwrap();
         let report = moved.join(NEARBY_STATUS_FILE);
         let expected = concat!(
-            "opendrop-nearby-status-v1\n",
+            "opendrop-nearby-status-v2\n",
             "window=observed\nlistener=observed\nbroadcast_submit=observed\n",
-            "inbound=not-observed\nend=discovery-expired\n",
+            "inbound=not-observed\nend=discovery-expired\nexpiry=only-local-source\n",
         );
         assert_eq!(std::fs::read_to_string(&report).unwrap(), expected);
         assert_eq!(
@@ -686,6 +713,40 @@ mod tests {
             .record_one_time_nearby_status(&NearbyLifecycleReceipt::default())
             .is_err());
         assert_eq!(std::fs::read_to_string(report).unwrap(), expected);
+    }
+
+    #[test]
+    fn one_time_status_emits_expiry_only_for_the_typed_timeout() {
+        for (end, suffix) in [
+            (
+                NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::NoPackets),
+                "end=discovery-expired\nexpiry=no-packets\n",
+            ),
+            (
+                NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::RejectedPackets),
+                "end=discovery-expired\nexpiry=rejected-packets\n",
+            ),
+            (
+                NearbyLifecycleEnd::VisibilityEnded,
+                "end=visibility-ended\nexpiry=not-applicable\n",
+            ),
+            (
+                NearbyLifecycleEnd::ReverseHandoff,
+                "end=reverse-handoff\nexpiry=not-applicable\n",
+            ),
+            (
+                NearbyLifecycleEnd::OtherFailure,
+                "end=other-failure\nexpiry=not-applicable\n",
+            ),
+        ] {
+            let report = NearbyLifecycleReceipt {
+                end,
+                ..NearbyLifecycleReceipt::default()
+            }
+            .encode();
+            assert!(report.ends_with(suffix), "{report}");
+            assert_eq!(report.lines().count(), 7);
+        }
     }
 
     #[test]

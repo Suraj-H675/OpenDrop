@@ -16,7 +16,7 @@ use opendrop_core::nearby::{
     NEARBY_TCP_PORT, NEARBY_UDP_PORT,
 };
 use opendrop_linux_receiver::storage::{
-    NearbyInboundObservation, NearbyLifecycleEnd, NearbyLifecycleReceipt,
+    NearbyDiscoveryExpiry, NearbyInboundObservation, NearbyLifecycleEnd, NearbyLifecycleReceipt,
 };
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -53,11 +53,21 @@ pub(super) fn lifecycle_end(error: &io::Error) -> NearbyLifecycleEnd {
         NearbyFailure::UdpSend | NearbyFailure::UdpReceive | NearbyFailure::TooManyPackets => {
             NearbyLifecycleEnd::DiscoveryFailed
         }
-        NearbyFailure::NoPackets
-        | NearbyFailure::OnlyLocalSource
-        | NearbyFailure::RejectedPackets
-        | NearbyFailure::WrongRole
-        | NearbyFailure::NoPermittedCandidate => NearbyLifecycleEnd::DiscoveryExpired,
+        NearbyFailure::NoPackets => {
+            NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::NoPackets)
+        }
+        NearbyFailure::OnlyLocalSource => {
+            NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::OnlyLocalSource)
+        }
+        NearbyFailure::RejectedPackets => {
+            NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::RejectedPackets)
+        }
+        NearbyFailure::WrongRole => {
+            NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::WrongRole)
+        }
+        NearbyFailure::NoPermittedCandidate => {
+            NearbyLifecycleEnd::DiscoveryExpired(NearbyDiscoveryExpiry::NoPermittedCandidate)
+        }
         NearbyFailure::Cancelled => NearbyLifecycleEnd::VisibilityEnded,
         NearbyFailure::TcpAcceptDescriptorLimit => NearbyLifecycleEnd::InboundAcceptFailed,
         NearbyFailure::TcpConnect => NearbyLifecycleEnd::ReverseConnectFailed,
@@ -546,10 +556,27 @@ mod tests {
             lifecycle_end(&typed(NearbyFailure::UdpDeviceBind)),
             NearbyLifecycleEnd::DiscoverySetupRefused
         );
-        assert_eq!(
-            lifecycle_end(&typed(NearbyFailure::NoPackets)),
-            NearbyLifecycleEnd::DiscoveryExpired
-        );
+        for (reason, detail) in [
+            (NearbyFailure::NoPackets, NearbyDiscoveryExpiry::NoPackets),
+            (
+                NearbyFailure::OnlyLocalSource,
+                NearbyDiscoveryExpiry::OnlyLocalSource,
+            ),
+            (
+                NearbyFailure::RejectedPackets,
+                NearbyDiscoveryExpiry::RejectedPackets,
+            ),
+            (NearbyFailure::WrongRole, NearbyDiscoveryExpiry::WrongRole),
+            (
+                NearbyFailure::NoPermittedCandidate,
+                NearbyDiscoveryExpiry::NoPermittedCandidate,
+            ),
+        ] {
+            assert_eq!(
+                lifecycle_end(&typed(reason)),
+                NearbyLifecycleEnd::DiscoveryExpired(detail)
+            );
+        }
         assert_eq!(
             lifecycle_end(&typed(NearbyFailure::Cancelled)),
             NearbyLifecycleEnd::VisibilityEnded
