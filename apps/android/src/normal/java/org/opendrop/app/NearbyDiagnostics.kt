@@ -145,6 +145,8 @@ internal class NearbyStatusPolicy {
     private var confirmedFiles = 0
     private var observedLanFailureRequiringFreshSearch = false
     private var singleFileNeedsFreshSearch = false
+    private var observedHotspotBeaconSubmission = false
+    private var observedHotspotWaitExpiry = false
 
     // A later failed lookup cannot undo an authenticated delivery. Retain the
     // prior warning only while explicitly checking that exact ID in this Activity.
@@ -163,6 +165,8 @@ internal class NearbyStatusPolicy {
         confirmedFiles = 0
         observedLanFailureRequiringFreshSearch = false
         singleFileNeedsFreshSearch = false
+        observedHotspotBeaconSubmission = false
+        observedHotspotWaitExpiry = false
         return Any().also { owner = it }
     }
 
@@ -175,6 +179,8 @@ internal class NearbyStatusPolicy {
 
     @Synchronized fun acceptDiagnosticForOwner(token: Any, code: NearbyDiagnostic, message: String): Boolean {
         if (!acceptForOwner(token, message, code.terminalFailure)) return false
+        if (code == NearbyDiagnostic.HotspotBeaconSent) observedHotspotBeaconSubmission = true
+        if (code == NearbyDiagnostic.HotspotWaitExpired) observedHotspotWaitExpiry = true
         observedLanFailureRequiringFreshSearch = when (code) {
             // The original observed Network can no longer authorize this selection.
             NearbyDiagnostic.LanSelectionChanged,
@@ -236,6 +242,12 @@ internal class NearbyStatusPolicy {
                 // Keep an actual transport diagnostic unless the engine has more
                 // specific receipt uncertainty or is settling a provisional stop.
                 if (!terminal || stopMessageShown || result.pending) last = result.message
+                // This attempt's successful UDP send only proves local submission, not peer receipt.
+                if (observedHotspotBeaconSubmission && observedHotspotWaitExpiry && !result.pending &&
+                    !stopping && recoveringId == null && position == 1 && total == 1) {
+                    last += "\nThis phone submitted a nearby announcement. " +
+                        "That doesn’t show whether the other device received it."
+                }
                 // A failed receipt-only check says nothing about the earlier upload.
                 // Pending outcomes and an exact prior cleanup warning already say not to resend.
                 if (recoveringId != null && !result.pending && cleanupWarning == null) {
