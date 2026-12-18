@@ -27,6 +27,23 @@ report_apk_verification_failure() {
   # Report which guard failed, not the device's path, inventory or digest.
   printf 'S1E_ANDROID_HOSTED_APK_FAIL:%s:%s\n' "$1" "$2" >&2
 }
+report_apk_readback_status() {
+  local kind="$1" status="$2" expected_path="$3" stderr_file="$4" stdout_file="$5"
+  local reason=stderr-empty stream=stdout-empty
+  [[ ! -s "$stdout_file" ]] || stream=stdout-present
+  if [[ -s "$stderr_file" ]]; then
+    reason=stderr-unclassified
+    # Single complete literal diagnostic for this validated path only. Never
+    # print the path, stderr text or any bytes read from the package.
+    if printf 'cat: %s: Permission denied\n' "$expected_path" | cmp -s - "$stderr_file"; then
+      reason=cat-reported-permission-denied
+    elif printf 'cat: %s: No such file or directory\n' "$expected_path" | cmp -s - "$stderr_file"; then
+      reason=cat-reported-missing
+    fi
+  fi
+  printf 'S1E_ANDROID_HOSTED_APK_READBACK_STATUS:%s:exit-%u:%s:%s\n' \
+    "$kind" "$status" "$reason" "$stream" >&2
+}
 if ! installed="$(packages 2>/dev/null)"; then
   report_apk_verification_failure normal package-list-command
   exit 1
@@ -37,7 +54,7 @@ if ! grep -Fxq "package:$pkg" <<< "$installed"; then
 fi
 verify_installed_apk() (
   local kind="$1" package="$2" expected="$3" input="$4"
-  local scratch features path digest expected_size actual_size
+  local scratch features path digest expected_size actual_size readback_status
   local -a paths=()
   # API 35 AOSP uses /data/app/~~<token>/<package>-<token>/base.apk.
   # Only URL-safe path characters and the exactly expected package can reach cat.
@@ -79,8 +96,13 @@ verify_installed_apk() (
     report_apk_verification_failure "$kind" base-input-size
     return 1
   fi
-  if ! timeout --kill-after=5s 90s "${device[@]}" shell -n -T "cat '${path#package:}'"       >"$scratch/bytes" 2>"$scratch/stderr"; then
+  if timeout --kill-after=5s 90s "${device[@]}" shell -n -T "cat '${path#package:}'" \
+      >"$scratch/bytes" 2>"$scratch/stderr"; then
+    :
+  else
+    readback_status=$?
     report_apk_verification_failure "$kind" base-readback-command
+    report_apk_readback_status "$kind" "$readback_status" "${path#package:}" "$scratch/stderr" "$scratch/bytes"
     return 1
   fi
   if [[ -s "$scratch/stderr" ]]; then
