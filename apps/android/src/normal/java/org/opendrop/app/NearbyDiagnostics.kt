@@ -47,6 +47,43 @@ internal fun ordinaryLanPreparationFeedback(
         nativeReply?.substringBefore(':') == "ERROR"
 }
 
+internal enum class OrdinaryLanRouteKind { Unicast, Unusable, LegacyUntyped }
+
+/** One app-visible IPv4 route already matched against the exact selected peer. */
+internal data class OrdinaryLanRouteMatch(
+    val prefix: Int,
+    val interfaceName: String?,
+    val hasGateway: Boolean,
+    val kind: OrdinaryLanRouteKind,
+)
+
+/** Qualify the most specific visible match before opening the original
+ * Network's socket. This is an app-visible preflight, not kernel reachability. */
+internal inline fun <T> openOrdinaryLanSocketOnDirectRoute(
+    selectedInterface: String?,
+    selectedPrefix: Int,
+    matches: List<OrdinaryLanRouteMatch>,
+    unavailable: () -> Unit,
+    open: () -> T,
+): T {
+    val bestPrefix = matches.maxOfOrNull { it.prefix }
+    val best = bestPrefix?.let { prefix -> matches.singleOrNull { it.prefix == prefix } }
+    val qualified = !selectedInterface.isNullOrBlank() && selectedPrefix in 16..30 &&
+        best != null && best.prefix in 1..32 && best.interfaceName == selectedInterface &&
+        !best.hasGateway && when (best.kind) {
+            OrdinaryLanRouteKind.Unicast -> true
+            OrdinaryLanRouteKind.Unusable -> false
+            // Before API 33 there is no public route type. Require the
+            // original on-link address prefix, never an untyped override.
+            OrdinaryLanRouteKind.LegacyUntyped -> best.prefix == selectedPrefix
+        }
+    require(qualified) {
+        unavailable()
+        "No uniquely visible direct route on the originally selected local link"
+    }
+    return open()
+}
+
 internal enum class OrdinaryLanConnectCause { Refused, Unreachable }
 
 /** Report only connection failures from this exact blocking connect call.

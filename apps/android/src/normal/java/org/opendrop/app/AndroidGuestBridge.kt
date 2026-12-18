@@ -6,6 +6,8 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.RouteInfo
+import android.os.Build
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -185,14 +187,34 @@ class AndroidGuestBridge internal constructor(
         }
         closeNetwork()
         val route = available.single()
-        if (selectedLan != null) {
-            val addresses = manager.getLinkProperties(route)?.linkAddresses.orEmpty()
-            check(addresses.any { selectedLan.matches(route.networkHandle, it.address, it.prefixLength) }) {
+        val socket = if (selectedLan == null) route.socketFactory.createSocket() else {
+            val links = manager.getLinkProperties(route)
+            check(links != null &&
+                links.linkAddresses.any { selectedLan.matches(route.networkHandle, it.address, it.prefixLength) }
+            ) {
                 reportLanFailure(NearbyDiagnostic.LanSelectionChanged)
                 "The selected nearby device's network changed. Choose a recipient again."
             }
+            // Keep the original network uniqueness check above. Now check
+            // the most specific visible route of that exact network only.
+            val matches = links.routes.filter { it.matches(peer) }.map {
+                OrdinaryLanRouteMatch(
+                    it.destination.prefixLength,
+                    it.`interface`,
+                    it.gateway?.isAnyLocalAddress == false,
+                    when {
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> OrdinaryLanRouteKind.LegacyUntyped
+                        it.type == RouteInfo.RTN_UNICAST -> OrdinaryLanRouteKind.Unicast
+                        else -> OrdinaryLanRouteKind.Unusable
+                    },
+                )
+            }
+            openOrdinaryLanSocketOnDirectRoute(links.interfaceName, selectedLan.prefix, matches, {
+                reportLanFailure(NearbyDiagnostic.LanRouteUnavailable)
+            }) {
+                route.socketFactory.createSocket()
+            }
         }
-        val socket = route.socketFactory.createSocket()
         var parcel: ParcelFileDescriptor? = null
         var duplicate: ParcelFileDescriptor? = null
         var handedOff = false
