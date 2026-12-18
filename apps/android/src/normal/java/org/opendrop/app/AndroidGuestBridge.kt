@@ -351,34 +351,39 @@ class AndroidGuestBridge internal constructor(
                 error("Owner foreground hotspot listener timed out/cancelled")
             }
             val incomingSocket = accepted
-            try {
-                val actualPeer = incomingSocket.inetAddress as? java.net.Inet4Address
-                if (cancelled.get() || incomingSocket.localAddress != local ||
-                    actualPeer == null ||
-                    !(if (peer == null) NearbyLocalWire.sameLink(local, actualPeer, localPrefix)
-                      else actualPeer == peer)) {
-                    report(NearbyDiagnostic.HotspotPeerRejected)
-                    error("Unexpected source or destination; guest rejected before TLS")
-                }
-                // A local address can move to another interface or become a
-                // client during the wait. Reconcile roles before passing the fd.
-                if (inspectHotspotRoute(peer) != selected) {
-                    report(NearbyDiagnostic.HotspotPeerRejected)
-                    error("Local fallback route changed")
-                }
-                report(NearbyDiagnostic.HotspotTcpAccepted)
-                incomingSocket.soTimeout = 250
-                val parcel = ParcelFileDescriptor.fromSocket(incomingSocket)
-                val descriptor = parcel.dup().detachFd()
+            return handOffPendingHotspotSocket(
+                incomingSocket,
+                qualify = {
+                    val actualPeer = incomingSocket.inetAddress as? java.net.Inet4Address
+                    if (cancelled.get() || incomingSocket.localAddress != local ||
+                        actualPeer == null ||
+                        !(if (peer == null) NearbyLocalWire.sameLink(local, actualPeer, localPrefix)
+                          else actualPeer == peer)) {
+                        report(NearbyDiagnostic.HotspotPeerRejected)
+                        error("Unexpected source or destination; guest rejected before TLS")
+                    }
+                    // A local address can move to another interface or become a
+                    // client during the wait. Reconcile roles before passing the fd.
+                    if (inspectHotspotRoute(peer) != selected) {
+                        report(NearbyDiagnostic.HotspotPeerRejected)
+                        error("Local fallback route changed")
+                    }
+                    report(NearbyDiagnostic.HotspotTcpAccepted)
+                    incomingSocket.soTimeout = 250
+                },
+                wrap = { ParcelFileDescriptor.fromSocket(it) },
+                duplicate = { it.dup() },
+            ) { wrapped, pending ->
                 synchronized(this) {
-                    check(!cancelled.get())
+                    check(!cancelled.get() && activeListener === listener &&
+                        activeSocket == null && activeParcel == null && connectingSocket == null)
+                    // Like the ordinary path, keep the duplicate Java-owned
+                    // until the exact socket can be handed to the native worker.
+                    val descriptor = pending.detachFd()
                     activeSocket = incomingSocket
-                    activeParcel = parcel
+                    activeParcel = wrapped
+                    descriptor
                 }
-                return descriptor
-            } catch (error: Exception) {
-                incomingSocket.close()
-                throw error
             }
         } finally {
             runCatching { activeBeacon?.close() }
