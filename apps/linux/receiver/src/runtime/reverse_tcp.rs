@@ -127,6 +127,7 @@ fn sockaddr(ip: Ipv4Addr, port: u16) -> sockaddr_in {
 /// Only a specific owner-selected interface, not the default route, may carry
 /// even a SYN. Requires kernel permission for SO_BINDTODEVICE: never degrade
 /// to an unbound connect() if unavailable.
+#[cfg(test)]
 pub(super) fn connect_exact(
     route: &DirectWifiRoute,
     running: &AtomicBool,

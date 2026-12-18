@@ -794,30 +794,33 @@ fn connect_one_foreground_guest(
     let _ = ui.try_send(UiEvent::Status(
         b"Select Everyone on this Linux desktop only after Android is waiting.\0",
     ));
-    while running.load(Ordering::Acquire) {
-        if guest
+    let visibility = loop {
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(window) = guest
             .admission
             .lock()
             .ok()
-            .is_some_and(|admission| !admission.remaining_visibility().is_zero())
+            .and_then(|admission| admission.discovery_window())
         {
-            break;
+            break window;
         }
         thread::sleep(Duration::from_millis(80));
-    }
-    if !running.load(Ordering::Acquire) {
-        return;
-    }
-    // Runtime cross-check immediately before first SYN, and after connect.
-    match reverse_tcp::connect_exact(&route, &running, false) {
+    };
+    // Bind the explicit path to the same original owner visibility as Nearby.
+    // Revocation/reopening cannot authorize this already-selected attempt.
+    match reverse_tcp::connect_exact_during_discovery(&route, &running, false, &|| {
+        visibility.is_open()
+    }) {
         Ok(socket) => {
-            let result = guest_runtime::route_connection(
+            let result = guest_runtime::route_nearby_connection(
                 socket,
-                None,
-                Some(&guest),
+                &guest,
                 &journal_path,
                 &ui,
                 &running,
+                &visibility,
             );
             if result.is_err() {
                 let _ = ui.try_send(UiEvent::Status(
