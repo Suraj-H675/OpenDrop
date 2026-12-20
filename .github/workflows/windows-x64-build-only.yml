@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   windows-x64:
-    # windows-2025 currently resolves to VS2026. This first gate requires the
-    # existing VS2022/CMake generator and pinned Windows App SDK 2.6.4.
-    runs-on: windows-2022
+    # The image label cannot prove tool versions. Check actual MSBuild and
+    # the selected serviced .NET 10.0.4xx SDK before invoking anything that builds.
+    runs-on: windows-2025
     timeout-minutes: 20
     defaults:
       run:
@@ -58,25 +58,44 @@ jobs:
             throw 'Missing mandatory TEST ONLY artwork disclosure'
           }
 
-      - name: Verify VS2022, MSBuild, SDK and .NET 8 tools
+      - name: Verify x64 MSBuild 18.9+ and the serviced .NET 10.0.4xx SDK
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Host "Runner image: $env:ImageOS / $env:ImageVersion"
-          dotnet --list-sdks
+          $sdkInventory = @(dotnet --list-sdks)
           if ($LASTEXITCODE -ne 0) { throw '.NET inventory failed' }
+          $sdk10 = @($sdkInventory | ForEach-Object {
+            if ($_ -match '^(10\.0\.4[0-9]{2}) \[' -and [version]$Matches[1] -ge [version]'10.0.405') { [version]$Matches[1] }
+          } | Sort-Object -Descending)
+          if ($sdk10.Count -eq 0) { throw 'Stable .NET 10.0.4xx SDK at or above 10.0.405 unavailable; no fallback' }
+          $sdkVersion = $sdk10[0].ToString()
+          # Only this disposable runner checkout receives the selection file.
+          $selection = Join-Path (Get-Location) 'global.json'
+          if (Test-Path -LiteralPath $selection) { throw 'Existing .NET SDK selection not owned by this job' }
+          @{ sdk = @{ version = $sdkVersion; rollForward = 'disable'; allowPrerelease = $false } } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $selection -Encoding utf8NoBOM
+          $actualSdk = (dotnet --version)
+          if ($LASTEXITCODE -ne 0 -or $actualSdk -cne $sdkVersion) { throw 'Selected SDK was not used' }
+          Write-Host "Pinned .NET SDK for this job: $sdkVersion"
+          "OPENDROP_DOTNET_SDK=$sdkVersion" >> $env:GITHUB_ENV
           $vswhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio/Installer/vswhere.exe'
           if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found' }
-          $vs = & $vswhere -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild -property installationPath
-          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'VS2022 MSBuild not installed' }
-          $msbuild = Join-Path ($vs | Select-Object -First 1) 'MSBuild/Current/Bin/MSBuild.exe'
-          if (-not (Test-Path -LiteralPath $msbuild)) { throw 'MSBuild.exe not found' }
-          $vcTools = Join-Path ($vs | Select-Object -First 1) 'VC/Tools/MSVC'
+          $vs = & $vswhere -latest -products '*' -version '[18.9,)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs -or @($vs).Count -ne 1) { throw 'MSBuild 18.9+ and x64 MSVC not installed together' }
+          $msbuild = Join-Path $vs 'MSBuild/Current/Bin/amd64/MSBuild.exe'
+          if (-not (Test-Path -LiteralPath $msbuild)) { throw 'x64 MSBuild.exe not found' }
+          $versionLines = @(& $msbuild -nologo -version)
+          if ($LASTEXITCODE -ne 0) { throw 'MSBuild version query failed' }
+          $versionText = @($versionLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($versionText.Count -ne 1 -or $versionText[0] -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$' -or
+              ([version]$versionText[0]) -lt [version]'18.9') { throw 'Actual x64 MSBuild is not a supported version' }
+          $vcTools = Join-Path $vs 'VC/Tools/MSVC'
           $dumpbin = Get-ChildItem -LiteralPath $vcTools -Directory |
             Sort-Object Name -Descending |
             ForEach-Object { Join-Path $_.FullName 'bin/Hostx64/x64/dumpbin.exe' } |
             Where-Object { Test-Path -LiteralPath $_ } |
             Select-Object -First 1
-          if (-not $dumpbin) { throw 'VS2022 x64 dumpbin.exe not found' }
+          if (-not $dumpbin) { throw 'Current VS x64 dumpbin.exe not found' }
           $sdkBin = Join-Path "${env:ProgramFiles(x86)}" 'Windows Kits/10/bin'
           $makeappx = Get-ChildItem -LiteralPath $sdkBin -Directory |
             Sort-Object Name -Descending |
@@ -84,9 +103,10 @@ jobs:
             Where-Object { Test-Path -LiteralPath $_ } |
             Select-Object -First 1
           if (-not $makeappx) { throw 'Windows SDK x64 makeappx.exe missing' }
-          Write-Host "VS2022: $vs"
-          Write-Host "MSBuild: $msbuild"
-          Write-Host "VS2022 Dumpbin: $dumpbin"
+          Write-Host "VS: $vs"
+          Write-Host "MSBuild: $msbuild ($($versionText[0]))"
+          Write-Host "x64 Dumpbin: $dumpbin"
+          "OPENDROP_VS=$vs" >> $env:GITHUB_ENV
           Write-Host "Windows SDK MakeAppx: $makeappx"
           "OPENDROP_MSBUILD=$msbuild" >> $env:GITHUB_ENV
           "OPENDROP_DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
@@ -95,8 +115,15 @@ jobs:
       - name: Build actual x64 Explorer COM DLL using MSVC
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S apps/windows/explorer -B apps/windows/explorer/build -G 'Visual Studio 17 2022' -A x64
-          if ($LASTEXITCODE -ne 0) { throw 'CMake VS2022 configuration failed' }
+          $devShell = Join-Path $env:OPENDROP_VS 'Common7/Tools/Launch-VsDevShell.ps1'
+          if (-not (Test-Path -LiteralPath $devShell)) { throw 'Visual Studio Developer Shell not found' }
+          & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $compiler = Get-Command cl.exe -ErrorAction SilentlyContinue
+          if ($env:VSCMD_ARG_TGT_ARCH -notin @('x64','amd64') -or -not $compiler -or
+              $compiler.Source -notmatch '(?i)[\\/]bin[\\/]Hostx64[\\/]x64[\\/]cl\.exe$' -or
+              -not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) { throw 'Native x64 MSVC/Ninja environment incomplete' }
+          cmake -S apps/windows/explorer -B apps/windows/explorer/build -G 'Ninja Multi-Config' -DCMAKE_CXX_COMPILER=cl.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Native x64 CMake/Ninja configuration failed' }
           cmake --build apps/windows/explorer/build --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'Explorer COM compilation failed' }
           $dll = 'apps/windows/explorer/build/Release/OpenDropExplorer.dll'
@@ -105,7 +132,7 @@ jobs:
           # Match complete dumpbin export-table rows, not similarly named or
           # decorated symbols, import names, explanatory text, or forwarders.
           $exports = @(& $env:OPENDROP_DUMPBIN /nologo /exports $dll)
-          if ($LASTEXITCODE -ne 0) { throw 'VS2022 dumpbin /exports failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'x64 dumpbin /exports failed' }
           foreach ($name in @('DllGetClassObject', 'DllCanUnloadNow')) {
             $symbol = [regex]::Escape($name)
             $exportRows = @($exports | Where-Object {
@@ -126,9 +153,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $project = 'apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj'
           # Evaluate the same configuration passed to Build, without running a target.
-          $evaluation = @(& $env:OPENDROP_MSBUILD $project /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxPackageSigningEnabled=false '-getProperty:WindowsPackageType,EnableMsixTooling,AppxPackage,GenerateAppxPackageOnBuild' '-getItem:AppxManifest')
+          $evaluation = @(& $env:OPENDROP_MSBUILD $project /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxPackageSigningEnabled=false '-getProperty:WindowsPackageType,EnableMsixTooling,AppxPackage,GenerateAppxPackageOnBuild,TargetFramework,NETCoreSdkVersion' '-getItem:AppxManifest')
           if ($LASTEXITCODE -ne 0) { throw 'MSBuild packaging configuration evaluation failed' }
           $configuration = ($evaluation -join "`n" | ConvertFrom-Json -ErrorAction Stop)
+          if ($configuration.Properties.TargetFramework -cne 'net10.0-windows10.0.22000.0' -or
+              $configuration.Properties.NETCoreSdkVersion -cne $env:OPENDROP_DOTNET_SDK) {
+            throw 'MSBuild did not use the reviewed .NET 10 target and selected SDK'
+          }
           if ($configuration.Properties.WindowsPackageType -ne 'MSIX' -or
               $configuration.Properties.EnableMsixTooling -ne 'true' -or
               $configuration.Properties.AppxPackage -ne 'true' -or
