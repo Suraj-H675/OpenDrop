@@ -1,5 +1,6 @@
 #pragma once
 #include <QDeadlineTimer>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QLabel>
@@ -149,11 +150,13 @@ public:
         dialog.setSupportedSchemes({QStringLiteral("file")});
         if (newProfile) {
             dialog.setWindowTitle(QStringLiteral("Create a new, empty one-time profile folder"));
-            dialog.setLabelText(QFileDialog::FileName, QStringLiteral("New folder name:"));
-            dialog.setLabelText(QFileDialog::Accept, QStringLiteral("Create one-time profile"));
             dialog.setAcceptMode(QFileDialog::AcceptSave);
             dialog.setOption(QFileDialog::DontConfirmOverwrite); // Rust always refuses EEXIST
-            dialog.setFileMode(QFileDialog::AnyFile);
+            dialog.setFileMode(QFileDialog::AnyFile); // Allow a name that does not yet exist.
+            // This dialog chooses a folder name, never the source file again.
+            dialog.setFilter(QDir::Dirs | QDir::AllDirs | QDir::Drives | QDir::NoDotAndDotDot);
+            dialog.setLabelText(QFileDialog::FileName, QStringLiteral("Type a new folder name:"));
+            dialog.setLabelText(QFileDialog::Accept, QStringLiteral("Create one-time profile"));
         } else {
             dialog.setWindowTitle(QStringLiteral("Choose one local file to share"));
             dialog.setFileMode(QFileDialog::ExistingFile);
