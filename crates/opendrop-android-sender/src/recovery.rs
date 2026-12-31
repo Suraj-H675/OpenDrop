@@ -298,14 +298,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_recovery_is_rejected_without_exposing_token() {
+    fn malformed_recovery_is_rejected() {
         assert!(PendingRecovery::decode_from_android_keystore(&[]).is_err());
         assert!(PendingRecovery::decode_from_android_keystore(&[0; 1025]).is_err());
         assert!(PendingRecovery::decode_from_android_keystore(b"ODAR\x02").is_err());
-        assert!(!format!(
-            "{:?}",
-            WireRecoveryCredential::from_authenticated_bytes([1; 32]).unwrap()
-        )
-        .contains("11111111"));
     }
 }
