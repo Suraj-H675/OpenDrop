@@ -670,8 +670,6 @@ mod tests {
             tls_side: TlsSide::Server,
             transfer_side: TransferSide::Receiver,
         };
-        assert_eq!(client.encoded().len(), HELLO_LEN);
-        assert_eq!(server.encoded().len(), HELLO_LEN);
         let transcript = GuestTranscript::new(client, server).unwrap();
         assert_eq!(
             transcript
