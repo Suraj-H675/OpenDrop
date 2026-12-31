@@ -1,7 +1,10 @@
 # Build the normal Android sender
 
-These instructions build the connected sender, not the offline diagnostic or
-the instrumentation-test app. Start in a fresh checkout on x86-64 Linux. Use
+These instructions build the connected Android sender, not the offline
+diagnostic or the instrumentation-test app. Android is a current product
+target; Linux is not. The verified build route below uses a fresh x86-64
+Linux-hosted CI checkout as tooling, not as a product platform. Native Windows
+host build instructions remain pending actual verification. Use
 JDK 17, Gradle 8.11.1, Android SDK platform 35 and build-tools 35.0.0,
 NDK 28.2.13676358, and Rust with Cargo (CI uses Rust 1.100.0).
 Set `ANDROID_HOME` to the SDK and put `gradle` and `cargo` on your path.
@@ -9,7 +12,7 @@ Set `ANDROID_HOME` to the SDK and put `gradle` and `cargo` on your path.
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 bash apps/android/build-normal-jni.sh
-gradle -p apps/android assembleNormalDebug
+gradle --no-daemon --dependency-verification strict -p apps/android assembleNormalDebug
 ```
 
 The APK is at `apps/android/build/outputs/apk/normal/debug/OpenDropAndroid-normal-debug.apk`.

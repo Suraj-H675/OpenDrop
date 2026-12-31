@@ -14,6 +14,10 @@ on:
       - '.github/scripts/hosted-home-focus.sh'
       - '.github/scripts/test-hosted-focus-handoff.sh'
       - '.github/workflows/android-normal-install.yml'
+      - '.[oO][pP][eE][nN][dD][rR][oO][pP]-[pP][rR][iI][vV][aA][tT][eE]'
+      - '.[oO][pP][eE][nN][dD][rR][oO][pP]-[pP][rR][iI][vV][aA][tT][eE]/**'
+      - '**/.[oO][pP][eE][nN][dD][rR][oO][pP]-[pP][rR][iI][vV][aA][tT][eE]'
+      - '**/.[oO][pP][eE][nN][dD][rR][oO][pP]-[pP][rR][iI][vV][aA][tT][eE]/**'
   pull_request:
     branches: [main]
     paths: *inputs
@@ -32,6 +36,16 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Refuse tracked private development paths
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          if any(b".opendrop-private" in path.lower().split(b"/") for path in tracked):
+              raise SystemExit("Forbidden private development path tracked")
+          PY
       - name: Verify hosted focus handoff using synthetic ADB
         shell: bash
         run: bash .github/scripts/test-hosted-focus-handoff.sh
