@@ -392,15 +392,11 @@ impl NativeP256Signer for KeystoreSigner {
 
 struct UriStream {
     port: AndroidPort,
-    extra: Vec<u8>,
 }
 impl UriStream {
     fn open(port: &AndroidPort, index: i32) -> Result<Self> {
         port.open_source(index)?;
-        Ok(Self {
-            port: port.clone(),
-            extra: Vec::new(),
-        })
+        Ok(Self { port: port.clone() })
     }
 }
 impl Read for UriStream {
@@ -408,16 +404,9 @@ impl Read for UriStream {
         if output.is_empty() {
             return Ok(0);
         }
-        if !self.extra.is_empty() {
-            let count = output.len().min(self.extra.len());
-            output[..count].copy_from_slice(&self.extra[..count]);
-            self.extra.drain(..count);
-            return Ok(count);
-        }
         let data = self.port.read_source(output.len().min(32 * 1024))?;
         let count = data.len().min(output.len());
         output[..count].copy_from_slice(&data[..count]);
-        self.extra.extend_from_slice(&data[count..]);
         Ok(count)
     }
 }

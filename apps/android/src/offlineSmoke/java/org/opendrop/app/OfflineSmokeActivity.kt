@@ -23,7 +23,6 @@ class OfflineSmokeActivity : Activity() {
     @Volatile private var stream: InputStream? = null
     @Volatile private var runGeneration = 0
     private lateinit var status: TextView
-    private lateinit var details: TextView
     private lateinit var inspect: Button
     private var files: List<SharedFile> = emptyList()
     private val maxBytes = 64L * 1024L * 1024L
@@ -53,7 +52,7 @@ class OfflineSmokeActivity : Activity() {
                 "Only share new synthetic files. Data is hashed in memory, not copied or uploaded."
             textSize = 15f
         })
-        details = TextView(this).apply {
+        val details = TextView(this).apply {
             text = error ?: if (files.isEmpty())
                 "Use Files → Share → OpenDrop OFFLINE TEST to inspect synthetic files."
             else files.joinToString("\n") {

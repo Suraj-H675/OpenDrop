@@ -19,7 +19,6 @@ class ShareSelectionLimitNoticeTest {
         for (failure in listOf(fakeProvider, wrapped, SecurityException("private provider detail"))) {
             val notice = shareSelectionFailureNotice(failure)
             assertEquals("This share could not be opened: missing/revoked grant or unsupported content.", notice)
-            assertFalse(notice.contains("private provider detail"))
         }
     }
 }

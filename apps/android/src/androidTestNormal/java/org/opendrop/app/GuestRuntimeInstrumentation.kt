@@ -326,7 +326,7 @@ class GuestRuntimeInstrumentation : Instrumentation() {
         requireTest(store.sealRecovery(recordId,
             System.currentTimeMillis() + 600_000L, disposable), "Keystore AES-GCM commit")
         requireTest(disposable.all { it == 0.toByte() }, "plaintext wipe after seal")
-        requireTest(store.latestPending() == recordId &&
+        requireTest(store.pendingIds() == listOf(recordId) &&
             store.unsealRecovery(recordId)?.size == 32, "encrypted recovery")
         requireTest(store.sealRecovery(secondId, System.currentTimeMillis() + 600_000L,
             ByteArray(32) { 11 }), "independent second encrypted recovery")

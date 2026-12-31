@@ -847,7 +847,6 @@ impl Journal {
         }
         let pinned = self.trusted_device(id)?;
         let peer = policy::Peer {
-            device_id: id,
             actual_key,
             pinned_key: pinned.as_ref().map(|p| &p.fingerprint),
             revoked: pinned.as_ref().is_some_and(|p| p.revoked),

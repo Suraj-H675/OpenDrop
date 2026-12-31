@@ -1,6 +1,6 @@
 //! Approved receiver visibility and per-peer consent. Discovery is a hint,
 //! never an authentication or authorization decision.
-use crate::identity::{DeviceId, KeyFingerprint};
+use crate::identity::KeyFingerprint;
 use crate::Error;
 
 pub const EVERYONE_MILLIS: i64 = 10 * 60 * 1000;
@@ -96,7 +96,6 @@ impl Visibility {
 }
 
 pub(crate) struct Peer<'a> {
-    pub device_id: &'a DeviceId,
     pub actual_key: &'a KeyFingerprint,
     pub pinned_key: Option<&'a KeyFingerprint>,
     pub revoked: bool,
@@ -118,7 +117,6 @@ pub(crate) fn decide_incoming(
     explicitly_approved: bool,
 ) -> ReceiveDecision {
     // DeviceId by itself and unverified advertisements are not trust.
-    let _ = peer.device_id;
     if visibility == EffectiveVisibility::Off || peer.revoked {
         return ReceiveDecision::Deny;
     }
@@ -147,9 +145,6 @@ pub(crate) fn decide_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn id() -> DeviceId {
-        DeviceId::parse(&"3".repeat(32)).unwrap()
-    }
     fn fp(s: char) -> KeyFingerprint {
         KeyFingerprint::parse(&s.to_string().repeat(64)).unwrap()
     }
@@ -176,10 +171,8 @@ mod tests {
     }
     #[test]
     fn guest_consent_never_upgrades_to_paired_auto_accept() {
-        let device = id();
         let key = fp('a');
         let guest = Peer {
-            device_id: &device,
             actual_key: &key,
             pinned_key: None,
             revoked: false,
@@ -200,11 +193,9 @@ mod tests {
     }
     #[test]
     fn unverified_changed_or_revoked_key_never_auto_receives() {
-        let device = id();
         let pinned = fp('a');
         let changed = fp('b');
         let mut peer = Peer {
-            device_id: &device,
             actual_key: &pinned,
             pinned_key: Some(&pinned),
             revoked: false,
