@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn public_vpn_linklocal_self_wrong_subnet_and_no_discovery_are_rejected() {
+    fn public_vpn_linklocal_self_wrong_subnet_are_rejected() {
         let packet = packet(AdvertisedRole::SenderTcpListener);
         let local = "10.34.80.134".parse().unwrap();
         for source in ["8.8.8.8", "100.101.102.103", "169.254.1.1", "10.35.1.7"] {
@@ -241,9 +241,6 @@ mod tests {
             NearbyCandidate::from_packet(&packet, "10.34.80.141".parse().unwrap(), local, 0)
                 .is_err()
         );
-        // Blocked multicast/discovery never implies an authenticated peer.
-        let unseen: Option<NearbyCandidate> = None;
-        assert!(unseen.is_none());
     }
 
     #[test]
