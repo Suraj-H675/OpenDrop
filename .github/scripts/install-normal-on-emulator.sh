@@ -12,12 +12,18 @@ test -s "$apk" && test -s "$testapk"
 [[ "$(sha256sum "$testapk" | cut -d' ' -f1)" == "${INSPECTED_TEST_APK_SHA256:?Missing test APK hash}" ]]
 local_hash="$(sha256sum "$apk" | cut -d' ' -f1)"
 [[ "$local_hash" == "${INSPECTED_APK_SHA256:?Missing inspected APK hash}" ]]
-inventory="$(adb devices | sed '1d; /^$/d')"
-[[ "$inventory" == $'emulator-5554\tdevice' ]]
 device=(adb -s emulator-5554)
-[[ "$("${device[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
-[[ "$("${device[@]}" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
-[[ "$("${device[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]]
+verify_fixture_device() {
+  local inventory qemu api abi
+  inventory="$(timeout --kill-after=2s 10s adb devices | sed '1d; /^$/d')" || return 1
+  [[ "$inventory" == $'emulator-5554\tdevice' ]] || return 1
+  qemu="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" || return 1
+  api="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.build.version.sdk | tr -d '\r')" || return 1
+  abi="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" || return 1
+  [[ "$qemu" == 1 && "$api" == 35 && "$abi" == x86_64 ]]
+}
+verify_fixture_device
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/hosted-home-focus.sh"
 packages() { "${device[@]}" shell pm list packages "$pkg" | tr -d '\r'; }
 before="$(packages)"
 ! grep -Fxq "package:$pkg" <<< "$before" || { echo 'Package already installed' >&2; exit 1; }
@@ -149,6 +155,46 @@ stop_fixture_process() {
   grep -Eq '^NAME[[:space:]]*$' <<< "$stopped" || return 1
   ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
 }
+prepare_focused_home() {
+  local home component package system_packages result snapshot deadline streak=0
+  # Only this disposable runner may establish a neutral launcher foreground.
+  # Process absence alone does not witness a completed window-focus handoff.
+  verify_fixture_device || { echo 'Hosted HOME setup failed: emulator identity' >&2; return 1; }
+  home="$(timeout --kill-after=2s 10s "${device[@]}" shell cmd package resolve-activity --components --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME | tr -d '\r')" ||
+    { echo 'Hosted HOME setup failed: resolve command' >&2; return 1; }
+  component="$(canonical_home_component "$home")" ||
+    { echo 'Hosted HOME setup failed: ambiguous launcher' >&2; return 1; }
+  package="${component%%/*}"
+  [[ "$package" != "$pkg" && "$package" != "$pkg.test" ]] ||
+    { echo 'Hosted HOME setup failed: target cannot be HOME' >&2; return 1; }
+  system_packages="$(timeout --kill-after=2s 10s "${device[@]}" shell pm list packages -s --user 0 "$package" | tr -d '\r')" ||
+    { echo 'Hosted HOME setup failed: system package query' >&2; return 1; }
+  grep -Fxq "package:$package" <<< "$system_packages" ||
+    { echo 'Hosted HOME setup failed: launcher is not a system package' >&2; return 1; }
+  result="$(timeout --kill-after=2s 15s "${device[@]}" shell am start -W --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME -n "$component" | tr -d '\r')" ||
+    { echo 'Hosted HOME setup failed: launcher start command' >&2; return 1; }
+  if ! grep -Fxq 'Status: ok' <<< "$result" || grep -Eq '^(Error:|Exception|Security exception)' <<< "$result"; then
+    echo 'Hosted HOME setup failed: launcher start status' >&2; return 1
+  fi
+  deadline=$((SECONDS + 10))
+  while ((SECONDS < deadline)); do
+    snapshot="$(timeout --kill-after=2s 3s "${device[@]}" shell dumpsys window displays | tr -d '\r')" ||
+      { echo 'Hosted HOME setup failed: focus query' >&2; return 1; }
+    if ((SECONDS >= deadline)); then break; fi
+    if home_focus_matches "$snapshot" "$component"; then
+      streak=$((streak + 1))
+      if ((streak == 2)); then
+        printf 'S1E_ANDROID_HOSTED_NEARBY_HOME_READY\n'
+        return 0
+      fi
+    else
+      streak=0
+    fi
+    sleep 0.2
+  done
+  echo 'Hosted HOME setup failed: focus not settled' >&2
+  return 1
+}
 expected_nearby_retry_receipt() {
   # Match one complete raw stream and exactly one success code for the
   # requested phase. Programmatic evidence never satisfies the focus gate.
@@ -196,13 +242,18 @@ run_storage_phase received-files-restart
 run_storage_phase private-inbox-move
 nearby_status=0
 if stop_fixture_process; then
-  run_nearby_retry_phase nearby-retry-programmatic || nearby_status=1
-  # These are disjoint assertions, not retries. Require a new witnessed stop
-  # before starting the original, still-required window-focused phase.
-  if stop_fixture_process; then
+  # Establish the neutral foreground before the focus-sensitive phase;
+  # the disjoint programmatic phase must not leave a previous Activity.
+  if prepare_focused_home; then
     run_nearby_retry_phase nearby-retry-ui || nearby_status=1
   else
-    echo 'Refused nearby-retry-ui: previous target process not confirmed stopped' >&2
+    nearby_status=1
+  fi
+  # Both original assertions remain required, once each, with a witnessed stop.
+  if stop_fixture_process; then
+    run_nearby_retry_phase nearby-retry-programmatic || nearby_status=1
+  else
+    echo 'Refused nearby-retry-programmatic: previous target process not confirmed stopped' >&2
     nearby_status=1
   fi
 else
