@@ -12,12 +12,17 @@ test -s "$apk" && test -s "$testapk"
 [[ "$(sha256sum "$testapk" | cut -d' ' -f1)" == "${INSPECTED_TEST_APK_SHA256:?Missing test APK hash}" ]]
 local_hash="$(sha256sum "$apk" | cut -d' ' -f1)"
 [[ "$local_hash" == "${INSPECTED_APK_SHA256:?Missing inspected APK hash}" ]]
-inventory="$(adb devices | sed '1d; /^$/d')"
-[[ "$inventory" == $'emulator-5554\tdevice' ]]
 device=(adb -s emulator-5554)
-[[ "$("${device[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
-[[ "$("${device[@]}" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
-[[ "$("${device[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]]
+verify_fixture_device() {
+  local inventory qemu api abi
+  inventory="$(timeout --kill-after=2s 10s adb devices | sed '1d; /^$/d')" || return 1
+  [[ "$inventory" == $'emulator-5554\tdevice' ]] || return 1
+  qemu="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" || return 1
+  api="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.build.version.sdk | tr -d '\r')" || return 1
+  abi="$(timeout --kill-after=2s 10s "${device[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')" || return 1
+  [[ "$qemu" == 1 && "$api" == 35 && "$abi" == x86_64 ]]
+}
+verify_fixture_device
 packages() { "${device[@]}" shell pm list packages "$pkg" | tr -d '\r'; }
 before="$(packages)"
 ! grep -Fxq "package:$pkg" <<< "$before" || { echo 'Package already installed' >&2; exit 1; }
@@ -54,7 +59,7 @@ if ! grep -Fxq "package:$pkg" <<< "$installed"; then
 fi
 verify_installed_apk() (
   local kind="$1" package="$2" expected="$3" input="$4"
-  local scratch features path digest expected_size actual_size readback_status
+  local scratch features path initial_path digest expected_size actual_size readback_status partial_size
   local -a paths=()
   # API 35 AOSP uses /data/app/~~<token>/<package>-<token>/base.apk.
   # Only URL-safe path characters and the exactly expected package can reach cat.
@@ -69,41 +74,74 @@ verify_installed_apk() (
   }
   trap 'cleanup_readback >/dev/null 2>&1' EXIT
 
-  # exec-out can return a stream without a remote exit code. Require the
-  # negotiated shell_v2 feature and do not allow the legacy raw fallback.
-  if ! features="$("${device[@]}" features 2>"$scratch/stderr")" ||
-     [[ -s "$scratch/stderr" ]] || ! grep -Fxq shell_v2 <<< "$features"; then
-    report_apk_verification_failure "$kind" base-shell-v2-unavailable
-    return 1
-  fi
-  if ! "${device[@]}" shell -n -T pm path "$package" >"$scratch/metadata" 2>"$scratch/stderr" ||
-     [[ -s "$scratch/stderr" ]]; then
-    report_apk_verification_failure "$kind" base-path-command
-    return 1
-  fi
-  mapfile -t paths < "$scratch/metadata"
-  if [[ ${#paths[@]} == 0 ]]; then
-    report_apk_verification_failure "$kind" base-path-empty
-    return 1
-  fi
-  path="${paths[0]}"
-  if [[ ${#paths[@]} != 1 || ! "$path" =~ $path_pattern || "${BASH_REMATCH[1]}" != "$package" ]] ||
-     ! printf '%s\n' "$path" | cmp -s - "$scratch/metadata"; then
-    report_apk_verification_failure "$kind" base-path-shape
-    return 1
-  fi
+  verify_base_path() {
+    # exec-out can return a stream without a remote exit code. Require the
+    # negotiated shell_v2 feature and do not allow the legacy raw fallback.
+    if ! features="$(timeout --kill-after=2s 10s "${device[@]}" features 2>"$scratch/stderr")" ||
+       [[ -s "$scratch/stderr" ]] || ! grep -Fxq shell_v2 <<< "$features"; then
+      report_apk_verification_failure "$kind" base-shell-v2-unavailable
+      return 1
+    fi
+    if ! timeout --kill-after=2s 10s "${device[@]}" shell -n -T pm path "$package" >"$scratch/metadata" 2>"$scratch/stderr" ||
+       [[ -s "$scratch/stderr" ]]; then
+      report_apk_verification_failure "$kind" base-path-command
+      return 1
+    fi
+    mapfile -t paths < "$scratch/metadata"
+    if [[ ${#paths[@]} == 0 ]]; then
+      report_apk_verification_failure "$kind" base-path-empty
+      return 1
+    fi
+    path="${paths[0]}"
+    if [[ ${#paths[@]} != 1 || ! "$path" =~ $path_pattern || "${BASH_REMATCH[1]}" != "$package" ]] ||
+       ! printf '%s\n' "$path" | cmp -s - "$scratch/metadata"; then
+      report_apk_verification_failure "$kind" base-path-shape
+      return 1
+    fi
+  }
+  verify_base_path || return 1
+  initial_path="$path"
   if ! expected_size="$(stat -c %s -- "$input" 2>/dev/null)" || [[ ! "$expected_size" =~ ^[1-9][0-9]*$ ]]; then
     report_apk_verification_failure "$kind" base-input-size
     return 1
   fi
-  if timeout --kill-after=5s 90s "${device[@]}" shell -n -T "cat '${path#package:}'" \
-      >"$scratch/bytes" 2>"$scratch/stderr"; then
+  readback() {
+    # The validated path excludes shell metacharacters. Map every remote cat
+    # failure to 1; shell_v2 default 255 then indicates a missing exit packet.
+    timeout --kill-after=5s 90s "${device[@]}" shell -n -T "cat '${path#package:}' || exit 1; exit 0" \
+      >"$scratch/bytes" 2>"$scratch/stderr"
+  }
+  if readback; then
     :
   else
     readback_status=$?
-    report_apk_verification_failure "$kind" base-readback-command
     report_apk_readback_status "$kind" "$readback_status" "${path#package:}" "$scratch/stderr" "$scratch/bytes"
-    return 1
+    # One bounded repeat of this read-only command is permitted for a
+    # suspected transport interruption, never after mismatched bytes or a
+    # reported command failure. Recheck exact device, feature and package path.
+    if [[ "$readback_status" == 255 && ! -s "$scratch/stderr" && -s "$scratch/bytes" ]] &&
+       partial_size="$(stat -c %s -- "$scratch/bytes" 2>/dev/null)" &&
+       [[ "$partial_size" =~ ^[1-9][0-9]*$ && "$partial_size" -le "$expected_size" ]] &&
+       cmp -s -n "$partial_size" -- "$input" "$scratch/bytes"; then
+      printf 'S1E_ANDROID_HOSTED_APK_READBACK_RETRY:%s:matching-prefix\n' "$kind"
+      if ! timeout --kill-after=2s 10s "${device[@]}" wait-for-device ||
+         ! verify_fixture_device || ! verify_base_path || [[ "$path" != "$initial_path" ]]; then
+        report_apk_verification_failure "$kind" base-readback-retry-identity
+        return 1
+      fi
+      # Shell redirections truncate the failed attempt; no partial-byte reuse.
+      if readback; then
+        :
+      else
+        readback_status=$?
+        report_apk_verification_failure "$kind" base-readback-command
+        report_apk_readback_status "$kind" "$readback_status" "${path#package:}" "$scratch/stderr" "$scratch/bytes"
+        return 1
+      fi
+    else
+      report_apk_verification_failure "$kind" base-readback-command
+      return 1
+    fi
   fi
   if [[ -s "$scratch/stderr" ]]; then
     report_apk_verification_failure "$kind" base-readback-stderr
