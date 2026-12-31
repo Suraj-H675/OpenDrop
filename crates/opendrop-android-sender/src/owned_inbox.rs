@@ -99,18 +99,6 @@ fn initialize_owned_children(
     Ok(layout)
 }
 
-#[cfg(test)]
-pub(crate) fn initialize_layout(
-    app_files: &File,
-    mut require_live: impl FnMut() -> Result<()>,
-) -> Result<File> {
-    check_directory(app_files, false)?;
-    let inbox = create_owned_dir(app_files, INBOX_DIRECTORY, &mut require_live)?;
-    let _writer = lock_inbox_writer(&inbox, &mut require_live)?;
-    initialize_owned_children(app_files, &inbox, require_live)?;
-    Ok(inbox)
-}
-
 pub(crate) const WRITER_LOCK: &str = "writer.lock";
 
 pub(crate) fn lock_inbox_writer(

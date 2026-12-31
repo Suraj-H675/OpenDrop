@@ -123,11 +123,6 @@ internal class ProtectedReceiptStore(context: Context) {
             .toList()
     }
 
-    // Retained only for backwards-compatible isolated instrumentation;
-    // the production recovery UI MUST use pendingIds() and explicit choice.
-    @Synchronized
-    fun latestPending(): String? = pendingIds().lastOrNull()
-
     @Synchronized
     fun pruneExpired() {
         val now = System.currentTimeMillis()

@@ -58,15 +58,11 @@ public:
         *commandName = kOpenDropCommand;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray *items, BOOL, EXPCMDSTATE *state) override {
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray *, BOOL, EXPCMDSTATE *state) override {
         if (!state) return E_POINTER;
         *state = ECS_DISABLED;
-        if (!items) return S_OK;
-        DWORD count = 0;
-        if (FAILED(items->GetCount(&count))) return S_OK;
         // The app handoff is deliberately unavailable until Windows runtime
         // integration is tested: never advertise a working command yet.
-        if (count > 0 && count <= 64) *state = ECS_DISABLED;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray *items, IBindCtx *) override {

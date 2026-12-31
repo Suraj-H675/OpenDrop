@@ -2,9 +2,7 @@ package org.opendrop.app
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.LinkAddress
 import android.os.SystemClock
 import java.io.Closeable
 import java.net.DatagramPacket
@@ -12,8 +10,6 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
-import java.net.SocketException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,10 +31,7 @@ internal object NearbyLocalWire {
     const val receiverListener = 1
     const val senderListener = 2
 
-    data class Candidate(val address: Inet4Address, val port: Int, val role: Int) {
-        // This is deliberately not a paired identity or trusted display name.
-        val label: String get() = "Nearby OpenDrop device (unverified)"
-    }
+    data class Candidate(val address: Inet4Address, val port: Int, val role: Int)
 
     fun privateLocal(address: Inet4Address): Boolean =
         address.isSiteLocalAddress && !address.isLoopbackAddress &&

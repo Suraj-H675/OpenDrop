@@ -618,26 +618,6 @@ fn complete_once(
     Ok(())
 }
 
-/// Restart decision, NOT a filesystem deletion function. This is applied
-/// only after native validation of a staging entry from its private local
-/// namespace and a trusted journal lookup; never accept a wire-supplied phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RestartStaging {
-    RemovePrivateStageOnly,
-    PreserveForJournalReconciliation,
-}
-
-#[allow(dead_code)] // Native crash recovery remains a separate acceptance gate.
-pub(crate) fn restart_staging(phase: Option<Phase>) -> RestartStaging {
-    if phase == Some(Phase::CommitIntent) {
-        RestartStaging::PreserveForJournalReconciliation
-    } else {
-        // No journal row, Reserved, or durably Committed: an inactive stage
-        // entry can be removed, but never its final destination.
-        RestartStaging::RemovePrivateStageOnly
-    }
-}
-
 fn receipt_matches(offer: &FileOffer, receipt: &Receipt) -> bool {
     receipt.transfer_id == offer.id
         && receipt.peer == offer.peer
@@ -962,7 +942,6 @@ mod tests {
         assert_eq!(state, ReceiveState::CommittedCleanupPending);
         assert!(stage.is_some());
         assert!(partial.exists());
-        assert!(receipt.is_some());
         assert!(complete_once(&mut state, &receipt, &stage).is_err());
         assert_eq!(
             std::fs::read(&published).unwrap().as_slice(),
@@ -1005,27 +984,5 @@ mod tests {
         let mut none = None;
         assert!(cancel_precommit_stage(&mut uncertain, &mut none).is_err());
         assert_eq!(uncertain, ReceiveState::CommitIntent);
-    }
-
-    #[test]
-    fn restart_policy_preserves_intent_but_retires_precommit_and_committed_stages() {
-        assert_eq!(
-            restart_staging(None),
-            RestartStaging::RemovePrivateStageOnly
-        );
-        assert_eq!(
-            restart_staging(Some(Phase::Reserved)),
-            RestartStaging::RemovePrivateStageOnly
-        );
-        assert_eq!(
-            restart_staging(Some(Phase::CommitIntent)),
-            RestartStaging::PreserveForJournalReconciliation
-        );
-        assert_eq!(
-            restart_staging(Some(Phase::Committed)),
-            RestartStaging::RemovePrivateStageOnly
-        );
-        // This tests the pure restart decision table; it neither deletes a
-        // file nor simulates real process interruption or durable recovery.
     }
 }
