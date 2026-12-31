@@ -1,22 +1,23 @@
 # Windows x64 hosted build gate (P1-A passed; Windows 11 runtime pending)
 
 The Windows x64 **source compilation and unsigned MSIX structural gate PASSED**
-on GitHub-hosted Windows Server 2022. This is **not** proof of installation on
+on GitHub-hosted Windows Server. This is **not** proof of installation on
 Windows 11, Share Target activation, Explorer runtime integration or working
 file transfers. Both Windows entry points deliberately fail closed until
 OpenDrop has a secure transfer queue.
 
 ## Verified compilation route: GitHub Actions hosted Windows x64
 
-The owner has **no accessible physical Windows PC**. The reviewed
-`.github/workflows/windows-x64-build-only.yml` uses standard **`windows-2022`**
-(Windows **Server** 2022 x64) with Visual Studio 2022/MSBuild, MSVC,
-Windows SDK 10.0.26100, CMake and .NET 8, as confirmed by actual hosted logs.
+Windows 11 is a current development target. The reviewed
+`.github/workflows/windows-x64-build-only.yml` uses standard **`windows-2025`**
+(Windows **Server** 2025 x64) with x64 MSBuild 18.9+, MSVC, CMake,
+Ninja Multi-Config, Windows SDK and a stable .NET 10.0.4xx SDK at or above
+10.0.405. The workflow checks the actual selected tool versions.
 Do not silently change project framework or SDK pins simply to use a newer
 runner label. Hosted Server CI establishes **compilation/package evidence only**,
 not Windows 11 Explorer/Share Target GUI or physical Wi-Fi acceptance.
 
-**Accepted P1-A evidence:** public source commit
+**Historical P1-A evidence:** public source commit
 [`dca454e987aa00047eb043dff78a6986b28ef5b1`](https://github.com/Suraj-H675/OpenDrop/commit/dca454e987aa00047eb043dff78a6986b28ef5b1)
 and [manual Windows build run 43242232569](https://github.com/Suraj-H675/OpenDrop/actions/runs/43242232569)
 (`workflow_dispatch`, attempt 1, **completed/success**). Real Windows tooling
@@ -27,6 +28,9 @@ unpacked it with MakeAppx, and checked its executable, Explorer DLL, three
 registration structure. The four earlier failed workflow runs remain valid
 development evidence; passing structural registration checks does not prove
 that Windows 11 will activate those registrations at runtime.
+The current build-only gate also passed on source
+[`6c433a61ec0a6c8cb80f4e562c334705404005b2`](https://github.com/Suraj-H675/OpenDrop/commit/6c433a61ec0a6c8cb80f4e562c334705404005b2)
+in [manual run 52992073277](https://github.com/Suraj-H675/OpenDrop/actions/runs/52992073277).
 
 The existing workflow retains read-only `contents: read` permissions, a manual
 `workflow_dispatch` trigger, no signing secrets, SHA-pinned checkout and
@@ -43,8 +47,9 @@ no paid runner, artifact upload, release or signing operation was used.
 
 ## Build prerequisites (hosted Server CI or later authorized Windows 11 host)
 
-- An approved **Windows x64 build environment**; Visual Studio 2022 MSBuild and MSVC
-  with Desktop C++/CMake support, .NET **8 SDK** and Windows SDK **10.0.22000.0
+- An approved **Windows x64 build environment**; x64 MSBuild 18.9+ and MSVC
+  with Desktop C++/CMake and Ninja Multi-Config support, .NET **10.0.4xx SDK
+  (10.0.405 or later in that band)** and Windows SDK **10.0.22000.0
   or later** (including MSIX/MakeAppx and signing tools).
 - Windows App SDK / WinUI 3 build dependencies, including NuGet restore access
   or an **already provisioned** compatible offline package cache for the pinned
@@ -65,11 +70,12 @@ no paid runner, artifact upload, release or signing operation was used.
 
 ## Ordered build procedure on the approved Windows environment
 
-From the checkout root in a VS 2022 Developer PowerShell (once the above
-dependencies are present):
+From the checkout root in an x64 Visual Studio Developer PowerShell with the
+tool versions verified by the current workflow (native Windows 11 full package
+build and runtime acceptance still require verification):
 
 ```powershell
-cmake -S .\apps\windows\explorer -B .\apps\windows\explorer\build -G "Visual Studio 17 2022" -A x64
+cmake -S .\apps\windows\explorer -B .\apps\windows\explorer\build -G "Ninja Multi-Config" -DCMAKE_CXX_COMPILER=cl.exe
 cmake --build .\apps\windows\explorer\build --config Release
 Test-Path .\apps\windows\explorer\build\Release\OpenDropExplorer.dll
 
@@ -105,5 +111,5 @@ receiver completion is claimed by either entry point.
 Official references: [Share Target](https://learn.microsoft.com/windows/apps/develop/windows-integration/receive-shared-data),
 [packaged Explorer integration](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer),
 [GitHub runner images](https://github.com/actions/runner-images),
-[Windows Server 2022 installed tools](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md),
+[Windows Server 2025 installed tools](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md),
 [GitHub hosted-runner pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing).

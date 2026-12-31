@@ -1,18 +1,29 @@
 # OpenDrop (working name)
 
 OpenDrop is an **early-stage** open-source project aiming to provide a secure,
-native-feeling, AirDrop-class local sharing experience. **Linux and Android
-are the current development targets.** Windows remains a longer-term target.
+native-feeling, AirDrop-class local sharing experience. **Windows and Android
+are the supported development targets.** Linux and macOS are no longer product
+targets; the retained Linux code and evidence are historical engineering inputs.
 
 **Development status:** This repository contains experimental production
 foundations and native platform integration work. It is **not yet a finished
 or security-audited file-sharing application**. A successfully built Android
-debug APK or compiled Linux component is not proof of end-to-end production
+debug APK or compiled platform component is not proof of end-to-end production
 sharing. Windows x64 compilation and unsigned MSIX package structure passed
 hosted CI; installation, native OS activation, Explorer runtime behavior and
 end-to-end Windows sharing are still untested.
 
-## Build the Linux desktop app from source
+## Build and development
+
+- [Windows x64 build and package validation](apps/windows/README.md)
+- [Android sender build and emulator validation](apps/android/README.md)
+- `crates/` contains shared Rust protocol, security and platform integration code.
+
+Development notes and local evidence can be kept in the ignored
+`.opendrop-private/` directory; never commit or package this directory, signing
+material or credentials.
+
+## Historical Linux desktop build (not a current product target)
 
 On x86-64 Linux, start in a fresh checkout of this repository. You need Rust
 with Cargo (CI uses Rust 1.100.0), a C/C++ toolchain, CMake 3.21 or newer,
@@ -47,14 +58,14 @@ For the normal Android sender, see [Android build instructions](apps/android/REA
 
 ## Scope and compatibility
 
-Our goal is a fast, intuitive, private local sharing experience across the
-three target platforms. Automatic nearby discovery, explicit consent, verified
+Our goal is a fast, intuitive, private local sharing experience across
+Windows and Android. Automatic nearby discovery, explicit consent, verified
 device trust, reliable transfers and native OS integration are goals that
 must be established by real platform testing before being advertised as
 working features.
 
-**Direct interoperability with Apple's proprietary AirDrop protocol is a
-separate research objective, not a supported capability of this project.**
+**Direct interoperability with Apple's proprietary AirDrop protocol is not
+a supported capability or current development target.**
 
 ## Name and attribution
 
