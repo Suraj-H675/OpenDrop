@@ -148,6 +148,26 @@ jobs:
           & $env:OPENDROP_MSBUILD apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj /t:Restore /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /verbosity:minimal
           if ($LASTEXITCODE -ne 0) { throw 'NuGet / WinUI restore failed' }
 
+      - name: Inspect only newly created synthetic StorageFiles
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testProject = 'apps/windows/tests/GrantedFileInspection.Tests.csproj'
+          $output = Join-Path $env:RUNNER_TEMP "opendrop-granted-inspection-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $output) { throw 'Synthetic output already exists' }
+          for ($parent = Get-Item -LiteralPath $env:RUNNER_TEMP; $parent; $parent = $parent.Parent) {
+            if (($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw 'Redirected synthetic output ancestor'
+            }
+          }
+          dotnet restore $testProject
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic inspection test restore failed' }
+          dotnet build $testProject --no-restore --configuration Release --output $output -m:2 "-p:OpenDropFixtureRoot=$output"
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic inspection test build failed' }
+          $test = Join-Path $output 'GrantedFileInspection.Tests.exe'
+          if (-not (Test-Path -LiteralPath $test -PathType Leaf)) { throw 'Synthetic inspection executable absent' }
+          & $test
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic StorageFile inspection failed' }
+
       - name: Verify effective WinUI single-project MSIX settings
         run: |
           $ErrorActionPreference = 'Stop'
@@ -230,6 +250,9 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $unpack $relative))) {
               throw "Missing required MSIX root payload: $relative"
             }
+          }
+          if (@(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter 'GrantedFileInspection.Tests*').Count -ne 0) {
+            throw 'Synthetic inspection test executable or assembly included in product package'
           }
           [xml]$manifest = Get-Content -LiteralPath (Join-Path $unpack 'AppxManifest.xml') -Raw
           $ns = [System.Xml.XmlNamespaceManager]::new($manifest.NameTable)

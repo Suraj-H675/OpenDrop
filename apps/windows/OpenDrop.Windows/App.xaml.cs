@@ -23,9 +23,12 @@ public partial class App : Application
             TextWrapping = TextWrapping.Wrap
         });
         _window.Content = panel;
-        _window.Activate();
 
         AppActivationArguments activation = AppInstance.GetCurrent().GetActivatedEventArgs();
+        if (activation.Kind == ExtendedActivationKind.Launch)
+            _ = new GrantedFileInspectionPanel(_window, panel);
+        _window.Activate();
+
         if (activation.Kind == ExtendedActivationKind.ShareTarget &&
             activation.Data is ShareTargetActivatedEventArgs share)
         {

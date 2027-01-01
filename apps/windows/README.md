@@ -6,6 +6,15 @@ Windows 11, Share Target activation, Explorer runtime integration or working
 file transfers. Both Windows entry points deliberately fail closed until
 OpenDrop has a secure transfer queue.
 
+Normal launch also offers an explicit local-file inspection: choose one file
+through the OS picker, then select Inspect to view its byte count and SHA-256.
+It reads at most 64 MiB of an accepted fixed local NTFS file via the granted
+StorageFile, not by reopening a displayed path, and does not send, queue,
+copy, or persist its contents or grant. Cloud/provider-managed files are not
+an offline guarantee. The Share Target still fails closed. The build-only
+gate tests synthetic StorageFiles, not actual packaged picker consent or GUI
+activation; physical Windows 11 runtime and transfers remain unverified.
+
 ## Verified compilation route: GitHub Actions hosted Windows x64
 
 Windows 11 is a current development target. The reviewed

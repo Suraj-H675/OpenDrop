@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22000.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);OPENDROP_SYNTHETIC_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../OpenDrop.Windows/GrantedFileInspection.cs" Link="GrantedFileInspection.cs" />
+    <AssemblyMetadata Include="OpenDropFixtureRoot" Value="$(OpenDropFixtureRoot)" />
+  </ItemGroup>
+  <Target Name="RequireOwnedFixtureOutput" BeforeTargets="CoreCompile">
+    <Error Condition="'$(OpenDropFixtureRoot)' == ''" Text="Synthetic test needs a freshly owned output directory." />
+  </Target>
+</Project>
