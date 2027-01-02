@@ -14,18 +14,21 @@
     <!-- Built separately with the Windows x64 CMake toolchain; packaged at the
          MSIX root to match the manifest's COM SurrogateServer Path. -->
     <OpenDropExplorerDll Condition="'$(OpenDropExplorerDll)' == ''">$(MSBuildThisFileDirectory)..\explorer\build\Release\OpenDropExplorer.dll</OpenDropExplorerDll>
+    <OpenDropEnrollmentDll Condition="'$(OpenDropEnrollmentDll)' == ''">$(MSBuildThisFileDirectory)..\..\..\target\x86_64-pc-windows-msvc\release\opendrop_core.dll</OpenDropEnrollmentDll>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.4" />
     <!-- The MSIX packaging targets consume @(AppxManifest), not a property. -->
     <AppxManifest Include="$(MSBuildThisFileDirectory)..\packaging\Package.appxmanifest" />
     <Content Include="$(OpenDropExplorerDll)" Link="OpenDropExplorer.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(OpenDropEnrollmentDll)" Link="OpenDropEnrollment.dll" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(MSBuildThisFileDirectory)..\packaging\Assets\StoreLogo.png" Link="Assets\StoreLogo.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(MSBuildThisFileDirectory)..\packaging\Assets\Square150x150Logo.png" Link="Assets\Square150x150Logo.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(MSBuildThisFileDirectory)..\packaging\Assets\Square44x44Logo.png" Link="Assets\Square44x44Logo.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="ValidateOpenDropPackageInputs" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('$(OpenDropExplorerDll)')" Text="Build the x64 Explorer COM DLL first: $(OpenDropExplorerDll)" />
+    <Error Condition="!Exists('$(OpenDropEnrollmentDll)')" Text="Build the pinned x64 enrollment DLL first: $(OpenDropEnrollmentDll)" />
     <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\packaging\Assets\StoreLogo.png')" Text="Missing MSIX StoreLogo.png in apps/windows/packaging/Assets." />
     <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\packaging\Assets\Square150x150Logo.png')" Text="Missing MSIX Square150x150Logo.png in apps/windows/packaging/Assets." />
     <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\packaging\Assets\Square44x44Logo.png')" Text="Missing MSIX Square44x44Logo.png in apps/windows/packaging/Assets." />

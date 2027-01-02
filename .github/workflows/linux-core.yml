@@ -66,6 +66,10 @@ jobs:
             windows_identity_enrollment::tests::status_ready_mismatch_unknown_or_fence_loss_never_reports_ready
             windows_identity_enrollment::tests::setup_status_does_not_authorize_later_creation_after_state_changes
             windows_identity_enrollment::tests::held_public_key_mismatch_never_invokes_proof_and_exact_match_invokes_once
+            windows_enrollment_boundary::tests::successful_result_requires_checked_release
+            windows_enrollment_boundary::tests::poison_overrides_every_result
+            windows_enrollment_boundary::tests::checked_release_keeps_exact_advisory_result
+            windows_enrollment_boundary::tests::preclaim_refusal_and_busy_remain_distinct
           )
           report="$RUNNER_TEMP/opendrop-core-regressions.txt"
           cargo test --frozen -p opendrop-core --lib --no-default-features \

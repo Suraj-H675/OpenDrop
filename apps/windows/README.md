@@ -6,6 +6,18 @@ Windows 11, Share Target activation, Explorer runtime integration or working
 file transfers. Both Windows entry points deliberately fail closed until
 OpenDrop has a secure transfer queue.
 
+Normal launch includes device identity setup: it checks the current protected
+Windows identity and offers one explicit Continue action if setup is needed.
+This does not start discovery or transfer. The native bridge accepts only the
+reviewed x64 developer package, holds a user/package-scoped exclusive lease,
+and verifies exact persisted state and CNG proof before reporting readiness.
+Pending, ambiguous, changed or unavailable state refuses rather than replacing
+a key. Setup cannot automatically retry; a closing window drains its current
+native operation. The source/build gate is not proof of installed production
+identity or successful production key creation. The current illustrative
+development publisher must not be silently replaced without a deliberate
+identity migration decision.
+
 Normal launch also offers an explicit local-file inspection: choose one file
 through the OS picker, then select Inspect to view its byte count and SHA-256.
 It reads at most 64 MiB of an accepted fixed local NTFS file via the granted
@@ -93,11 +105,16 @@ cmake -S .\apps\windows\explorer -B .\apps\windows\explorer\build -G "Ninja Mult
 cmake --build .\apps\windows\explorer\build --config Release
 Test-Path .\apps\windows\explorer\build\Release\OpenDropExplorer.dll
 
+cargo +1.100.0-x86_64-pc-windows-msvc rustc --locked --release --target x86_64-pc-windows-msvc -p opendrop-core --lib --features windows-enrollment-product --crate-type cdylib -j2
+Test-Path .\target\x86_64-pc-windows-msvc\release\opendrop_core.dll
+
 msbuild .\apps\windows\OpenDrop.Windows\OpenDrop.Windows.csproj /t:Restore /p:Platform=x64 /p:RuntimeIdentifier=win-x64
 msbuild .\apps\windows\OpenDrop.Windows\OpenDrop.Windows.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxPackageSigningEnabled=false
 ```
 
-Do **not** proceed after a failed build or missing DLL. The C# MSBuild project
+The native enrollment DLL is linked into the package as
+`OpenDropEnrollment.dll`; the manual gate checks its two exact exports, native
+architecture, imports and packaged byte identity. Do **not** proceed after a failed build or missing DLL. The C# MSBuild project
 now includes the **prebuilt x64** Explorer DLL as `OpenDropExplorer.dll` at the
 package root and includes all three assets at their Manifest paths; it fails
 early when any of these files is absent. The DLL is deliberately compiled by

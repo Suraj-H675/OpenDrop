@@ -142,10 +142,33 @@ jobs:
             Write-Host "Verified exact COM DLL export: $name"
           }
 
+      - name: Compile pinned native Windows enrollment bridge (no activation)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $devShell = Join-Path $env:OPENDROP_VS 'Common7/Tools/Launch-VsDevShell.ps1'
+          & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $toolchain = '1.100.0-x86_64-pc-windows-msvc'
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain unavailable' }
+          $target = Join-Path $env:RUNNER_TEMP "opendrop-enrollment-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $target) { throw 'Enrollment build output already exists' }
+          cargo "+$toolchain" rustc --locked --release --target x86_64-pc-windows-msvc --target-dir $target -p opendrop-core --lib --features windows-enrollment-product --crate-type cdylib -j2
+          if ($LASTEXITCODE -ne 0) { throw 'Native enrollment bridge compile failed' }
+          $dll = Join-Path $target 'x86_64-pc-windows-msvc/release/opendrop_core.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Enrollment DLL unavailable' }
+          $headers = @(& $env:OPENDROP_DUMPBIN /nologo /headers $dll)
+          if ($LASTEXITCODE -ne 0 -or -not ($headers -match '8664 machine')) { throw 'Enrollment DLL is not AMD64' }
+          & apps/windows/verify-enrollment-exports.ps1 -Dll $dll -Dumpbin $env:OPENDROP_DUMPBIN
+          $imports = @(& $env:OPENDROP_DUMPBIN /nologo /imports $dll)
+          if ($LASTEXITCODE -ne 0 -or -not ($imports -match '(?i)NCryptOpenKey') -or
+              ($imports -match '(?i)NCryptDeleteKey|WinHttp|WinInet|ws2_32\.dll')) { throw 'Unexpected enrollment DLL imports' }
+          "OPENDROP_ENROLLMENT_DLL=$dll" >> $env:GITHUB_ENV
+          "OPENDROP_ENROLLMENT_SHA=$((Get-FileHash -LiteralPath $dll).Hash)" >> $env:GITHUB_ENV
+
       - name: Restore pinned WinUI 3 / Windows App SDK 2.6.4
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:OPENDROP_MSBUILD apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj /t:Restore /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /verbosity:minimal
+          & $env:OPENDROP_MSBUILD apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj /t:Restore /p:Platform=x64 /p:RuntimeIdentifier=win-x64 "/p:OpenDropEnrollmentDll=$env:OPENDROP_ENROLLMENT_DLL" /verbosity:minimal
           if ($LASTEXITCODE -ne 0) { throw 'NuGet / WinUI restore failed' }
 
       - name: Inspect only newly created synthetic StorageFiles
@@ -198,7 +221,7 @@ jobs:
       - name: Build native WinUI app and unsigned test MSIX
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:OPENDROP_MSBUILD apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxPackageSigningEnabled=false /verbosity:minimal
+          & $env:OPENDROP_MSBUILD apps/windows/OpenDrop.Windows/OpenDrop.Windows.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxPackageSigningEnabled=false "/p:OpenDropEnrollmentDll=$env:OPENDROP_ENROLLMENT_DLL" /verbosity:minimal
           if ($LASTEXITCODE -ne 0) { throw 'WinUI 3 x64/MSIX compilation failed' }
 
       - name: Inspect actual unsigned MSIX payload and registrations
@@ -210,7 +233,9 @@ jobs:
           $sourceNs.AddNamespace('f', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
           $sourceIdentity = $sourceManifest.SelectSingleNode('/f:Package/f:Identity', $sourceNs)
           if (-not $sourceIdentity -or $sourceIdentity.GetAttribute('Name') -ne 'org.opendrop.OpenDrop' -or
-              $sourceIdentity.GetAttribute('ProcessorArchitecture') -ne 'x64') {
+              $sourceIdentity.GetAttribute('Publisher') -cne 'CN=OpenDropDevelopment' -or
+             $sourceIdentity.GetAttribute('Version') -cne '0.1.0.0' -or
+             $sourceIdentity.GetAttribute('ProcessorArchitecture') -ne 'x64') {
             throw 'Unexpected reviewed source MSIX identity or architecture'
           }
           $version = $sourceIdentity.GetAttribute('Version')
@@ -243,6 +268,7 @@ jobs:
             'AppxManifest.xml',
             'OpenDrop.Windows.exe',
             'OpenDropExplorer.dll',
+            'OpenDropEnrollment.dll',
             'Assets/StoreLogo.png',
             'Assets/Square150x150Logo.png',
             'Assets/Square44x44Logo.png'
@@ -250,6 +276,15 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $unpack $relative))) {
               throw "Missing required MSIX root payload: $relative"
             }
+          }
+          $packedEnrollment = Join-Path $unpack 'OpenDropEnrollment.dll'
+          if ((Get-FileHash -LiteralPath $packedEnrollment).Hash -cne $env:OPENDROP_ENROLLMENT_SHA) {
+            throw 'Packaged enrollment DLL differs from exact reviewed native build'
+          }
+          if (@(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter 'opendrop_core.dll').Count -ne 0 -or
+              @(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter 'opendrop_core.pdb').Count -ne 0 -or
+              @(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter 'OpenDropEnrollment.dll').Count -ne 1) {
+            throw 'Duplicate enrollment DLL in package'
           }
           if (@(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter 'GrantedFileInspection.Tests*').Count -ne 0) {
             throw 'Synthetic inspection test executable or assembly included in product package'
@@ -261,11 +296,14 @@ jobs:
           $ns.AddNamespace('com', 'http://schemas.microsoft.com/appx/manifest/com/windows10')
           $ns.AddNamespace('desktop5', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/5')
           $identity = $manifest.SelectSingleNode('//f:Identity', $ns)
+          $app = $manifest.SelectSingleNode('//f:Application', $ns)
           $cls = $manifest.SelectSingleNode('//com:Class', $ns)
           $verb = $manifest.SelectSingleNode('//desktop5:Verb', $ns)
           $share = $manifest.SelectSingleNode("//uap:Extension[@Category='windows.shareTarget']", $ns)
           if (-not $identity -or $identity.ProcessorArchitecture -ne 'x64' -or $identity.GetAttribute('Name') -ne 'org.opendrop.OpenDrop' -or
-              $identity.GetAttribute('Version') -ne $version) {
+              $identity.GetAttribute('Publisher') -cne 'CN=OpenDropDevelopment' -or
+              $identity.GetAttribute('Version') -ne $version -or -not $app -or
+              $app.GetAttribute('Id') -cne 'App' -or $app.GetAttribute('Executable') -cne 'OpenDrop.Windows.exe') {
             throw 'Unexpected MSIX identity/CPU architecture'
           }
           if (-not $cls -or -not $verb -or -not $share) { throw 'Missing Share Target or COM/Explorer registration' }

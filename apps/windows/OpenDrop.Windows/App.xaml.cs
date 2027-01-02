@@ -17,16 +17,24 @@ public partial class App : Application
     {
         _window = new Window();
         var panel = new StackPanel { Spacing = 12, Padding = new Thickness(24) };
-        panel.Children.Add(new TextBlock
-        {
-            Text = "OpenDrop Nearby integration is under development.",
-            TextWrapping = TextWrapping.Wrap
-        });
         _window.Content = panel;
 
         AppActivationArguments activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         if (activation.Kind == ExtendedActivationKind.Launch)
+        {
+            _window.Title = "OpenDrop";
+            _ = new EnrollmentPanel(_window, panel);
+            panel.Children.Add(new TextBlock { Text = "Local file inspection", FontSize = 18 });
             _ = new GrantedFileInspectionPanel(_window, panel);
+        }
+        else
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = "OpenDrop Nearby integration is under development.",
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
         _window.Activate();
 
         if (activation.Kind == ExtendedActivationKind.ShareTarget &&

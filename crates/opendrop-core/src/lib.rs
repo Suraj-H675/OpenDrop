@@ -22,8 +22,28 @@ pub mod wire;
 
 #[cfg(test)]
 mod durable_receipts_tests;
+#[cfg(any(
+    test,
+    all(
+        windows,
+        target_arch = "x86_64",
+        feature = "windows-enrollment-product"
+    )
+))]
+mod windows_enrollment_boundary;
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    feature = "windows-enrollment-product"
+))]
+mod windows_enrollment_product;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_identity_enrollment;
+#[cfg(all(
+    feature = "windows-enrollment-product",
+    not(all(windows, target_arch = "x86_64"))
+))]
+compile_error!("Windows enrollment product requires native Windows x64");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

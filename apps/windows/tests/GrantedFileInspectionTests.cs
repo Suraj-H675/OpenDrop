@@ -47,6 +47,7 @@ internal static class GrantedFileInspectionTests
         Require(args.Length == 0 && expectedOutput is not null && Path.IsPathFullyQualified(expectedOutput) && string.Equals(
             Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), expectedOutput,
             StringComparison.OrdinalIgnoreCase), "exact synthetic build output required");
+        EnrollmentSessionTests.Run();
         // Only freshly allocated synthetic fixture. No user-supplied path,
         // device, provider, networking, or recursive fixture removal.
         var root = Path.Combine(AppContext.BaseDirectory, "fixture-" + Guid.NewGuid().ToString("N"));

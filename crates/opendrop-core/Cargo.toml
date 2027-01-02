@@ -12,6 +12,8 @@ linux-kwallet-gpg = ["linux-qt-consent"]
 # Explicit CI-only native socket fixture gate. Never enabled by production
 # receiver builds; no runtime CLI can select its synthetic owner actions.
 hosted-guest-fixture = []
+# Native Windows package adapter only; no Android/Linux feature reach.
+windows-enrollment-product = ["dep:windows"]
 
 [dependencies]
 # Offline cached, mature SQLite API; review/update at a deliberate dependency gate.
@@ -23,6 +25,13 @@ thiserror = "=2.0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.4", features = ["time", "process", "fs"], optional = true }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows = { version = "=0.62.2", optional = true, features = [
+    "Storage", "Storage_Streams", "Storage_FileProperties", "Storage_Search", "Foundation", "Foundation_Collections",
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_Packaging_Appx", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_Memory"
+] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
