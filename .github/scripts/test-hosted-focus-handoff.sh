@@ -20,6 +20,12 @@ reject home_focus_matches $' mCurrentFocus=Window{abcd u0 NotificationShade}\n m
 reject home_focus_matches $' mCurrentFocus=null\n mFocusedApp=ActivityRecord{ef01 u0 com.android.launcher3/.Launcher t7}' "$canonical"
 reject home_focus_matches "$settled"$'\n mCurrentFocus=null' "$canonical"
 reject home_focus_matches "${settled//u0/u10}" "$canonical"
+[[ "$(home_focus_category "$settled" "$canonical")" == matched ]]
+[[ "$(home_focus_category '' "$canonical")" == missing-focus-record ]]
+[[ "$(home_focus_category "$settled"$'\n mCurrentFocus=null' "$canonical")" == ambiguous-focus-record ]]
+[[ "$(home_focus_category $' mCurrentFocus=null\n mFocusedApp=ActivityRecord{ef01 u0 com.android.launcher3/.Launcher t7}' "$canonical")" == null-focus ]]
+[[ "$(home_focus_category "${settled//u0/u10}" "$canonical")" == unrecognized-window ]]
+[[ "$(home_focus_category $' mCurrentFocus=Window{abcd u0 org.opendrop.app/.ShareIngressActivity}\n mFocusedApp=ActivityRecord{ef01 u0 com.android.launcher3/.Launcher t7}' "$canonical")" == window-component-mismatch ]]
 echo 'Synthetic HOME component/focus predicates PASS (settled, short/full, stale, overlay, null, ambiguous, wrong user, invalid resolution).'
 
 parent="$(cd -- "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" && pwd -P)"
@@ -69,11 +75,16 @@ case "$*" in
     reads=0
     [[ ! -f "$root/focus-reads" ]] || read -r reads < "$root/focus-reads"
     reads=$((reads+1)); echo "$reads" > "$root/focus-reads"
-    if [[ "$reads" == 1 ]]; then
-      echo ' mCurrentFocus=Window{abcd u0 org.opendrop.app/.ShareIngressActivity}'
-    else
-      echo ' mCurrentFocus=Window{abcd u0 com.android.launcher3/com.android.launcher3.Launcher}'
-    fi
+    # Model a slow already-started launcher (>10 seconds across successful,
+    # individually bounded queries), then an interrupted settled streak.
+    if ((reads <= 5)); then sleep 2.1; fi
+    case "$reads" in
+      1|5|7) echo ' mCurrentFocus=Window{abcd u0 org.opendrop.app/.ShareIngressActivity}' ;;
+      2) echo ' mCurrentFocus=null' ;;
+      3) printf '%s\n' ' mCurrentFocus=null' ' mCurrentFocus=Window{abcd u0 com.android.launcher3/.Launcher}' ;;
+      4) echo ' mCurrentFocus=Window{abcd u10 com.android.launcher3/.Launcher}' ;;
+      *) echo ' mCurrentFocus=Window{abcd u0 com.android.launcher3/com.android.launcher3.Launcher}' ;;
+    esac
     echo ' mFocusedApp=ActivityRecord{ef01 u0 com.android.launcher3/.Launcher t7}' ;;
   'uninstall org.opendrop.app.test') rm -f -- "$root/instrument" ;;
   'uninstall org.opendrop.app') rm -f -- "$root/normal" ;;
@@ -89,7 +100,7 @@ case "$*" in
         # Model stale/unsettled initial focus, not a real Android repro.
         # The original host launches programmatic first with no HOME witness.
         if [[ ! -f "$root/home-started" || ! -f "$root/focus-reads" ]] ||
-           [[ "$(cat "$root/focus-reads")" -lt 3 ]] ||
+           [[ "$(cat "$root/focus-reads")" -lt 9 ]] ||
            grep -Fxq nearby-retry-programmatic "$root/nearby-order"; then
           printf 'INSTRUMENTATION_RESULT: stream=S1E_ANDROID_ART_FAIL:nearby-retry-ui:AssertionError:stage=nearby-retry-no-socket:nearby-ui:foreground-focus\nINSTRUMENTATION_CODE: 0\n'
           exit 0
@@ -123,6 +134,6 @@ grep -Fxq S1E_ANDROID_HOSTED_NEARBY_HOME_READY "$base/work/log"
 grep -Fxq S1E_ANDROID_HOSTED_NEARBY_VERIFIED:nearby-retry-ui "$base/work/log"
 grep -Fxq S1E_ANDROID_HOSTED_NEARBY_VERIFIED:nearby-retry-programmatic "$base/work/log"
 [[ "$(cat "$base/work/nearby-order")" == $'nearby-retry-ui\nnearby-retry-programmatic' ]]
-[[ "$(cat "$base/work/focus-reads")" -ge 3 ]]
+[[ "$(cat "$base/work/focus-reads")" -ge 9 ]]
 [[ ! -e "$base/work/normal" && ! -e "$base/work/instrument" ]]
 echo 'Synthetic actual hosted shell HOME handoff and focused-before-programmatic regression PASS.'

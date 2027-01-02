@@ -156,7 +156,7 @@ stop_fixture_process() {
   ! grep -Fxq "$pkg" <<< "$stopped" || { echo 'Target process survived force-stop' >&2; return 1; }
 }
 prepare_focused_home() {
-  local home component package system_packages result snapshot deadline streak=0
+  local home component package system_packages result snapshot deadline streak=0 samples=0 category=not-observed
   # Only this disposable runner may establish a neutral launcher foreground.
   # Process absence alone does not witness a completed window-focus handoff.
   verify_fixture_device || { echo 'Hosted HOME setup failed: emulator identity' >&2; return 1; }
@@ -176,12 +176,14 @@ prepare_focused_home() {
   if ! grep -Fxq 'Status: ok' <<< "$result" || grep -Eq '^(Error:|Exception|Security exception)' <<< "$result"; then
     echo 'Hosted HOME setup failed: launcher start status' >&2; return 1
   fi
-  deadline=$((SECONDS + 10))
+  deadline=$((SECONDS + 30))
   while ((SECONDS < deadline)); do
     snapshot="$(timeout --kill-after=2s 3s "${device[@]}" shell dumpsys window displays | tr -d '\r')" ||
       { echo 'Hosted HOME setup failed: focus query' >&2; return 1; }
     if ((SECONDS >= deadline)); then break; fi
-    if home_focus_matches "$snapshot" "$component"; then
+    category="$(home_focus_category "$snapshot" "$component")"
+    samples=$((samples + 1))
+    if [[ "$category" == matched ]]; then
       streak=$((streak + 1))
       if ((streak == 2)); then
         printf 'S1E_ANDROID_HOSTED_NEARBY_HOME_READY\n'
@@ -192,7 +194,7 @@ prepare_focused_home() {
     fi
     sleep 0.2
   done
-  echo 'Hosted HOME setup failed: focus not settled' >&2
+  printf 'Hosted HOME setup failed: focus not settled (samples=%d last=%s)\n' "$samples" "$category" >&2
   return 1
 }
 expected_nearby_retry_receipt() {
