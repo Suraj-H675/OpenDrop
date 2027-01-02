@@ -38,7 +38,7 @@ internal static class EnrollmentNativeBridge
         if (id.FamilyName != Family || id.Name != "org.opendrop.OpenDrop" ||
             id.Publisher != "CN=OpenDropDevelopment" ||
             id.Version.Major != 0 || id.Version.Minor != 1 || id.Version.Build != 0 ||
-            id.Version.Revision != 0 || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            id.Version.Revision != 1 || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new InvalidOperationException("OpenDrop package identity is unavailable.");
         string root = package.InstalledLocation.Path;
         if (!Path.IsPathFullyQualified(root))

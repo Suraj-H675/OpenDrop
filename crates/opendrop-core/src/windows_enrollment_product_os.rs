@@ -158,7 +158,7 @@ fn exact_package() -> Stage<()> {
                 version.Minor,
                 version.Build,
                 version.Revision,
-            ) == (0, 1, 0, 0)
+            ) == (0, 1, 0, 1)
             && id_text(&buf, needed as usize, id.name)? == NAME
             && id_text(&buf, needed as usize, id.publisher)? == "CN=OpenDropDevelopment"
             && (resource_id.is_null() || id_text(&buf, needed as usize, resource_id)?.is_empty())

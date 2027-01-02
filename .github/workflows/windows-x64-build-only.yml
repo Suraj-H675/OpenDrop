@@ -234,7 +234,7 @@ jobs:
           $sourceIdentity = $sourceManifest.SelectSingleNode('/f:Package/f:Identity', $sourceNs)
           if (-not $sourceIdentity -or $sourceIdentity.GetAttribute('Name') -ne 'org.opendrop.OpenDrop' -or
               $sourceIdentity.GetAttribute('Publisher') -cne 'CN=OpenDropDevelopment' -or
-             $sourceIdentity.GetAttribute('Version') -cne '0.1.0.0' -or
+             $sourceIdentity.GetAttribute('Version') -cne '0.1.0.1' -or
              $sourceIdentity.GetAttribute('ProcessorArchitecture') -ne 'x64') {
             throw 'Unexpected reviewed source MSIX identity or architecture'
           }
