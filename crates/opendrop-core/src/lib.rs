@@ -22,6 +22,8 @@ pub mod wire;
 
 #[cfg(test)]
 mod durable_receipts_tests;
+#[cfg(test)]
+mod windows_identity_enrollment;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

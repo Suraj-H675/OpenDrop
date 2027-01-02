@@ -45,6 +45,20 @@ jobs:
             durable_receipts_tests::crash_after_file_publication_recovers_by_read_only_hash_inspection
             durable_receipts_tests::absence_or_hash_mismatch_never_manufactures_completion
             receiver::tests::cancellation_is_only_precommit_and_terminal
+            windows_identity_enrollment::tests::explicit_creation_commits_pending_before_key_and_ready_after_proof
+            windows_identity_enrollment::tests::wrong_scope_and_competing_owner_never_access_marker_or_key
+            windows_identity_enrollment::tests::known_or_unknown_key_in_either_provider_refuses_new_identity
+            windows_identity_enrollment::tests::malformed_pending_or_ready_marker_never_provisions
+            windows_identity_enrollment::tests::pending_write_or_readback_failure_never_calls_create
+            windows_identity_enrollment::tests::finalized_key_without_ready_receipt_is_uncertain_and_never_recreated
+            windows_identity_enrollment::tests::lost_fence_refuses_subsequent_steps_and_preserves_uncertainty
+            windows_identity_enrollment::tests::ready_reopens_only_exact_expected_identity_without_mutating_state
+            windows_identity_enrollment::tests::ready_missing_unknown_changed_or_competing_provider_refuses_before_sign
+            windows_identity_enrollment::tests::wrong_provider_device_id_or_unproven_marker_refuses_before_sign
+            windows_identity_enrollment::tests::proof_change_or_fence_loss_during_sign_never_returns_identity
+            windows_identity_enrollment::tests::successful_but_changed_marker_readback_never_returns_identity
+            windows_identity_enrollment::tests::zero_nonce_refuses_create_and_verify_before_mutation
+            windows_identity_enrollment::tests::ready_fence_loss_before_sign_refuses_without_signing
           )
           report="$RUNNER_TEMP/opendrop-core-regressions.txt"
           cargo test --frozen -p opendrop-core --lib --no-default-features \
