@@ -14,12 +14,12 @@ pub mod journal;
 #[cfg(all(target_os = "linux", feature = "linux-qt-consent"))]
 pub mod linux_one_time;
 pub mod nearby;
-#[cfg(test)]
-mod windows_nearby_policy;
 pub mod policy;
 pub mod receiver;
 #[cfg(windows)]
 pub(crate) mod windows_cng;
+#[cfg(test)]
+mod windows_nearby_policy;
 pub mod wire;
 
 #[cfg(test)]

@@ -296,27 +296,23 @@ mod tests {
                 ..wifi()
             },
         ] {
-            assert!(
-                select_receiver_link(
-                    1,
-                    &[LinkSnapshot {
-                        wifi: Some(facts),
-                        ..link()
-                    }]
-                )
-                .is_none()
-            );
-        }
-        assert!(
-            select_receiver_link(
+            assert!(select_receiver_link(
                 1,
                 &[LinkSnapshot {
-                    wifi: None,
+                    wifi: Some(facts),
                     ..link()
                 }]
             )
-            .is_none()
-        );
+            .is_none());
+        }
+        assert!(select_receiver_link(
+            1,
+            &[LinkSnapshot {
+                wifi: None,
+                ..link()
+            }]
+        )
+        .is_none());
         assert!(select_receiver_link(0, &[link()]).is_none());
         assert!(select_receiver_link(1, &[LinkSnapshot { luid: 0, ..link() }]).is_none());
         assert!(select_receiver_link(1, &[LinkSnapshot { index: 0, ..link() }]).is_none());
@@ -357,19 +353,17 @@ mod tests {
         ] {
             assert!(select_receiver_link(1, &[link(), conflict]).is_none());
         }
-        assert!(
-            select_receiver_link(
-                1,
-                &[
-                    link(),
-                    LinkSnapshot {
-                        wifi: None,
-                        ..other
-                    }
-                ]
-            )
-            .is_some()
-        );
+        assert!(select_receiver_link(
+            1,
+            &[
+                link(),
+                LinkSnapshot {
+                    wifi: None,
+                    ..other
+                }
+            ]
+        )
+        .is_some());
         for source in [
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
