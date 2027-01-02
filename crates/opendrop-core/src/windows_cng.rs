@@ -6,10 +6,15 @@
 //! actual TPM provenance, user-approval UI or Explorer activation.
 #![cfg(windows)]
 
+use crate::guest::P256Spki;
 use crate::guest_tls::NativeP256Signer;
 use crate::identity::DeviceId;
+use crate::windows_identity_enrollment::{
+    device_id_from_spki, prove_expected_public_key, Provider,
+};
 use crate::Error;
 use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use std::fmt;
 use std::sync::Mutex;
@@ -96,9 +101,7 @@ const PERSIST_PROPERTY: u32 = 0x8000_0000;
 const HARDWARE: u32 = 0x1;
 const SOFTWARE: u32 = 0x2;
 const ALLOW_SIGN: u32 = 0x2;
-const PRIVATE_EXPORT_FLAGS: u32 = 0xF;
 const NTE_BAD_KEYSET: Status = 0x80090016_u32 as Status;
-const NTE_NOT_FOUND: Status = 0x80090011_u32 as Status;
 const PUBLIC_ECDSA_P256_MAGIC: u32 = 0x31534345;
 const SPKI_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
@@ -137,7 +140,7 @@ struct Handles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderClass {
+enum ProviderClass {
     /// Microsoft Platform Crypto Provider, requires provider-reported TPM
     /// hardware flag (not attestation or proof of device security policy).
     IntegratedTpm,
@@ -163,9 +166,9 @@ impl ProviderClass {
 /// Immutable public key and a locked, non-exportable persisted NCrypt key
 /// handle. The provider is ALWAYS explicitly selected: no silent TPM failure
 /// → software downgrade, rekey, or OS prompt that can block a TLS callback.
-pub struct WindowsCngSigner {
+struct WindowsCngSigner {
     handles: Mutex<Handles>,
-    spki: [u8; 91],
+    spki: P256Spki,
     class: ProviderClass,
 }
 impl fmt::Debug for WindowsCngSigner {
@@ -187,7 +190,7 @@ fn property_u32(handle: Handle, property: &str) -> Result<u32, Error> {
             (&mut value as *mut u32).cast::<u8>(),
             4,
             &mut size,
-            0,
+            SILENT,
         )
     })?;
     if size != 4 {
@@ -196,7 +199,7 @@ fn property_u32(handle: Handle, property: &str) -> Result<u32, Error> {
     Ok(value)
 }
 
-fn public_spki(key: Handle) -> Result<[u8; 91], Error> {
+fn public_spki(key: Handle) -> Result<P256Spki, Error> {
     let blob_type = wide("ECCPUBLICBLOB");
     let mut size = 0u32;
     valid(unsafe {
@@ -208,7 +211,7 @@ fn public_spki(key: Handle) -> Result<[u8; 91], Error> {
             std::ptr::null_mut(),
             0,
             &mut size,
-            0,
+            SILENT,
         )
     })?;
     // BCRYPT_ECCKEY_BLOB header: magic u32, key bytes u32, X[32], Y[32].
@@ -226,7 +229,7 @@ fn public_spki(key: Handle) -> Result<[u8; 91], Error> {
             blob.as_mut_ptr(),
             72,
             &mut written,
-            0,
+            SILENT,
         )
     })?;
     if written != 72
@@ -241,7 +244,7 @@ fn public_spki(key: Handle) -> Result<[u8; 91], Error> {
     spki[26] = 4;
     spki[27..].copy_from_slice(&blob[8..72]);
     // The shared parser later validates SPKI format and a real signature.
-    Ok(spki)
+    P256Spki::from_canonical_der(&spki)
 }
 
 fn strict_positive_integer(raw: &[u8; 32], into: &mut Vec<u8>) -> Result<(), Error> {
@@ -282,7 +285,15 @@ fn p1363_to_der(raw: &[u8; 64]) -> Result<Vec<u8>, Error> {
     Ok(der)
 }
 
-impl WindowsCngSigner {
+// Held public identity is not a NativeP256Signer. Only a successful proof
+// can turn this exact key handle into a signing-capable object.
+struct HeldCngKey {
+    handles: Handles,
+    spki: P256Spki,
+    class: ProviderClass,
+}
+
+impl HeldCngKey {
     fn open_provider(class: ProviderClass) -> Result<CngHandle, Error> {
         let mut handle = 0;
         valid(unsafe {
@@ -292,7 +303,7 @@ impl WindowsCngSigner {
             return Err(Error::Unauthorized);
         }
         let provider = CngHandle(handle);
-        if property_u32(provider.0, "Impl Type")? & class.expected_flag() == 0 {
+        if property_u32(provider.0, "Impl Type")? & (HARDWARE | SOFTWARE) != class.expected_flag() {
             return Err(Error::Unauthorized);
         }
         Ok(provider)
@@ -303,39 +314,34 @@ impl WindowsCngSigner {
         provider: CngHandle,
         key: CngHandle,
     ) -> Result<Self, Error> {
-        let policy = property_u32(key.0, "Export Policy")?;
-        if policy & PRIVATE_EXPORT_FLAGS != 0 || property_u32(key.0, "Key Usage")? & ALLOW_SIGN == 0
+        if property_u32(key.0, "Export Policy")? != 0
+            || property_u32(key.0, "Key Usage")? != ALLOW_SIGN
         {
             return Err(Error::Unauthorized);
         }
         let spki = public_spki(key.0)?;
-        let result = Self {
-            handles: Mutex::new(Handles { key, provider }),
+        Ok(Self {
+            handles: Handles { key, provider },
             spki,
             class,
-        };
-        let challenge = b"OpenDrop/S1/CNG/IdentityProof/v1";
-        let signature = result.sign_ecdsa_p256_sha256_der(challenge)?;
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &result.spki[26..])
-            .verify(challenge, &signature)
-            .map_err(|_| Error::Unauthorized)?;
-        Ok(result)
+        })
     }
 
-    fn open_named(class: ProviderClass, name: &str) -> Result<Self, Error> {
+    fn open_named(class: ProviderClass, name: &str) -> Result<Option<Self>, Error> {
         let provider = Self::open_provider(class)?;
         let mut handle = 0;
-        valid(unsafe { NCryptOpenKey(provider.0, &mut handle, wide(name).as_ptr(), 0, SILENT) })?;
+        let status =
+            unsafe { NCryptOpenKey(provider.0, &mut handle, wide(name).as_ptr(), 0, SILENT) };
+        // NCryptOpenKey documents BAD_KEYSET as "specified key was not found".
+        // No other provider error (or anomalous output) establishes absence.
+        if status == NTE_BAD_KEYSET && handle == 0 {
+            return Ok(None);
+        }
+        valid(status)?;
         if handle == 0 {
             return Err(Error::Unauthorized);
         }
-        Self::from_handles(class, provider, CngHandle(handle))
-    }
-
-    /// Open an already-provisioned installation key. Missing/locked/changed
-    /// provider is an ERROR, never an implicit new identity.
-    pub fn open_existing(class: ProviderClass) -> Result<Self, Error> {
-        Self::open_named(class, PRODUCTION_KEY_NAME)
+        Self::from_handles(class, provider, CngHandle(handle)).map(Some)
     }
 
     fn provision_named(class: ProviderClass, name: &str) -> Result<Self, Error> {
@@ -344,11 +350,11 @@ impl WindowsCngSigner {
         let lookup =
             unsafe { NCryptOpenKey(provider.0, &mut existing, wide(name).as_ptr(), 0, SILENT) };
         if lookup == 0 {
-            // An identity already exists: never rotate it.
+            // An identity already exists: never rotate it or sign to inspect it.
             let _existing = CngHandle(existing);
             return Err(Error::Unauthorized);
         }
-        if lookup != NTE_BAD_KEYSET && lookup != NTE_NOT_FOUND {
+        if lookup != NTE_BAD_KEYSET || existing != 0 {
             return Err(Error::Unauthorized);
         }
         let mut new_key = 0;
@@ -373,7 +379,7 @@ impl WindowsCngSigner {
                 wide("Export Policy").as_ptr(),
                 (&no_export as *const u32).cast::<u8>(),
                 4,
-                PERSIST_PROPERTY,
+                PERSIST_PROPERTY | SILENT,
             )
         })?;
         let sign_only = ALLOW_SIGN;
@@ -383,46 +389,102 @@ impl WindowsCngSigner {
                 wide("Key Usage").as_ptr(),
                 (&sign_only as *const u32).cast::<u8>(),
                 4,
-                PERSIST_PROPERTY,
+                PERSIST_PROPERTY | SILENT,
             )
         })?;
         valid(unsafe { NCryptFinalizeKey(key.0, SILENT) })?;
         Self::from_handles(class, provider, key)
     }
 
-    /// Provision exactly once, only after an audited local onboarding
-    /// gesture expressly selecting this provider's security class.
-    pub fn provision_with_explicit_owner_consent(class: ProviderClass) -> Result<Self, Error> {
-        Self::provision_named(class, PRODUCTION_KEY_NAME)
+    fn prove_expected(self, expected: &P256Spki) -> Result<WindowsCngSigner, Error> {
+        let actual = self.spki.clone();
+        prove_expected_public_key(&actual, expected, || self.prove())
     }
 
-    pub fn provider_class(&self) -> ProviderClass {
+    fn prove(self) -> Result<WindowsCngSigner, Error> {
+        let result = WindowsCngSigner {
+            handles: Mutex::new(self.handles),
+            spki: self.spki,
+            class: self.class,
+        };
+        let mut nonce = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::Unauthorized)?;
+        if nonce == [0; 32] {
+            return Err(Error::Unauthorized);
+        }
+        let mut challenge = b"OpenDrop/S1/CNG/IdentityProof/v2\0".to_vec();
+        challenge.extend_from_slice(&nonce);
+        let signature = result.sign_ecdsa_p256_sha256_der(&challenge)?;
+        let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &result.spki.as_der()[26..]);
+        verifier
+            .verify(&challenge, &signature)
+            .map_err(|_| Error::Unauthorized)?;
+        // A signature must not also validate against a different challenge.
+        let last = challenge.len() - 1;
+        challenge[last] ^= 1;
+        if verifier.verify(&challenge, &signature).is_ok() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(result)
+    }
+}
+
+// These internal ports are for the future package/lease-bound enrollment
+// adapter only. No product caller or generic signing interface is wired here.
+pub(crate) fn lookup_enrollment(provider: Provider) -> Result<Option<P256Spki>, Error> {
+    let class = match provider {
+        Provider::Software => ProviderClass::WindowsUserProtected,
+        Provider::AlternateTpm => ProviderClass::IntegratedTpm,
+    };
+    Ok(HeldCngKey::open_named(class, PRODUCTION_KEY_NAME)?.map(|held| held.spki.clone()))
+}
+
+pub(crate) fn create_enrollment_software() -> Result<P256Spki, Error> {
+    let signer =
+        HeldCngKey::provision_named(ProviderClass::WindowsUserProtected, PRODUCTION_KEY_NAME)?
+            .prove()?;
+    Ok(signer.spki.clone())
+}
+
+pub(crate) fn verify_enrollment_software(expected: &P256Spki) -> Result<P256Spki, Error> {
+    let held = HeldCngKey::open_named(ProviderClass::WindowsUserProtected, PRODUCTION_KEY_NAME)?
+        .ok_or(Error::Unauthorized)?;
+    let signer = held.prove_expected(expected)?;
+    Ok(signer.spki.clone())
+}
+
+impl WindowsCngSigner {
+    // Existing named CI fixtures only; neither wrapper can be invoked by
+    // production callers. Production uses the fixed-name enrollment ports.
+    #[cfg(test)]
+    fn open_named(class: ProviderClass, name: &str) -> Result<Self, Error> {
+        HeldCngKey::open_named(class, name)?
+            .ok_or(Error::Unauthorized)?
+            .prove()
+    }
+
+    #[cfg(test)]
+    fn provision_named(class: ProviderClass, name: &str) -> Result<Self, Error> {
+        HeldCngKey::provision_named(class, name)?.prove()
+    }
+
+    #[cfg(test)]
+    fn provider_class(&self) -> ProviderClass {
         self.class
     }
 
-    /// Stable public-key-derived identity removes any need for a second
-    /// plaintext device-ID file; rotation requires a different key.
-    pub fn installation_device_id(&self) -> Result<DeviceId, Error> {
-        let hash = digest(
-            &SHA256,
-            &[
-                b"OpenDrop/S1/WindowsDeviceId/v1\0".as_slice(),
-                self.spki.as_slice(),
-            ]
-            .concat(),
-        );
-        let mut text = String::with_capacity(32);
-        for byte in &hash.as_ref()[..16] {
-            use std::fmt::Write;
-            write!(&mut text, "{byte:02x}").map_err(|_| Error::Unauthorized)?;
-        }
-        DeviceId::parse(&text)
+    // Stable public-key-derived identity uses exactly the shared S1 formula.
+    #[cfg(test)]
+    fn installation_device_id(&self) -> Result<DeviceId, Error> {
+        Ok(device_id_from_spki(&self.spki))
     }
 }
 
 impl NativeP256Signer for WindowsCngSigner {
     fn canonical_public_spki_der(&self) -> Result<Vec<u8>, Error> {
-        Ok(self.spki.to_vec())
+        Ok(self.spki.as_der().to_vec())
     }
 
     fn sign_ecdsa_p256_sha256_der(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
@@ -457,7 +519,7 @@ impl NativeP256Signer for WindowsCngSigner {
             )
         })?;
         let der = p1363_to_der(&signature)?;
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.spki[26..])
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.spki.as_der()[26..])
             .verify(message, &der)
             .map_err(|_| Error::Unauthorized)?;
         signature.fill(0);

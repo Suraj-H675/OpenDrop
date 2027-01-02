@@ -1,6 +1,5 @@
-//! Enrollment transition contract, test-only until the real Windows owner,
-//! package settings and CNG adapter are independently qualified.
-//! No actual package settings, provider or signing operation occurs here.
+//! Shared Windows enrollment transitions. The OS-owned lease and package
+//! settings adapter must be qualified separately before product activation.
 use crate::{
     guest::{GuestSpkiFingerprint, P256Spki},
     identity::DeviceId,
@@ -8,36 +7,40 @@ use crate::{
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
+pub(crate) enum Provider {
     Software,
     AlternateTpm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Identity {
-    fingerprint: GuestSpkiFingerprint,
-    device_id: DeviceId,
+pub(crate) struct Identity {
+    pub(crate) fingerprint: GuestSpkiFingerprint,
+    pub(crate) device_id: DeviceId,
 }
 
 impl Identity {
-    fn from_spki(spki: &P256Spki) -> Self {
-        // Same S1 domain and truncation as WindowsCngSigner::installation_device_id.
-        let mut hash = Sha256::new();
-        hash.update(b"OpenDrop/S1/WindowsDeviceId/v1\0");
-        hash.update(spki.as_der());
-        let hex = hash.finalize()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+    pub(crate) fn from_spki(spki: &P256Spki) -> Self {
         Self {
             fingerprint: spki.fingerprint(),
-            device_id: DeviceId::parse(&hex).unwrap(),
+            device_id: device_id_from_spki(spki),
         }
     }
 }
 
+/// Stable S1 public-key-derived Windows DeviceId. Shared with CNG.
+pub(crate) fn device_id_from_spki(spki: &P256Spki) -> DeviceId {
+    let mut hash = Sha256::new();
+    hash.update(b"OpenDrop/S1/WindowsDeviceId/v1\0");
+    hash.update(spki.as_der());
+    let hex = hash.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    // The fixed 16-byte digest prefix always yields 32 lower-case hex digits.
+    DeviceId::parse(&hex).expect("canonical S1 DeviceId")
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Marker {
+pub(crate) enum Marker {
     Absent,
     Malformed,
     Pending {
@@ -52,13 +55,13 @@ enum Marker {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Presence {
+pub(crate) enum Presence {
     Absent,
     Present(P256Spki),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     WrongPackage,
     Busy,
     Fenced,
@@ -69,7 +72,7 @@ enum Fault {
     Uncertain,
 }
 
-trait Backend {
+pub(crate) trait Backend {
     // Future adapter must establish exact installed product package identity,
     // not a caller-provided path, UI boolean or QA identity.
     fn product_admitted(&mut self) -> bool;
@@ -118,7 +121,15 @@ fn step<B: Backend, T>(
     result
 }
 
-fn create<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
+fn require_absent<B: Backend>(backend: &mut B, lease: &B::Lease) -> Result<(), Fault> {
+    for provider in [Provider::Software, Provider::AlternateTpm] {
+        if step(backend, lease, |b, l| b.lookup(l, provider))? != Presence::Absent {
+            return Err(Fault::Refused);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn create<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
     if !backend.product_admitted() {
         return Err(Fault::WrongPackage);
     }
@@ -126,11 +137,7 @@ fn create<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
     if step(backend, &lease, B::read_marker)? != Marker::Absent {
         return Err(Fault::Refused);
     }
-    for provider in [Provider::Software, Provider::AlternateTpm] {
-        if step(backend, &lease, |b, l| b.lookup(l, provider))? != Presence::Absent {
-            return Err(Fault::Refused);
-        }
-    }
+    require_absent(backend, &lease)?;
     let nonce = step(backend, &lease, B::fresh_nonce)?;
     if nonce == [0; 16] {
         return Err(Fault::Refused);
@@ -164,40 +171,85 @@ fn create<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
     Ok(identity)
 }
 
-fn verify<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
+pub(crate) fn verify<B: Backend>(backend: &mut B) -> Result<Identity, Fault> {
     if !backend.product_admitted() {
         return Err(Fault::WrongPackage);
     }
     let lease = backend.claim()?;
+    let marker = step(backend, &lease, B::read_marker)?;
+    verify_ready(backend, &lease, marker)
+}
+
+fn verify_ready<B: Backend>(
+    backend: &mut B,
+    lease: &B::Lease,
+    marker: Marker,
+) -> Result<Identity, Fault> {
     let Marker::Ready {
         nonce,
         provider: Provider::Software,
         identity,
-    } = step(backend, &lease, B::read_marker)?
+    } = marker
     else {
         return Err(Fault::Refused);
     };
     if nonce == [0; 16] {
         return Err(Fault::Refused);
     }
-    let Presence::Present(expected) =
-        step(backend, &lease, |b, l| b.lookup(l, Provider::Software))?
+    let Presence::Present(expected) = step(backend, lease, |b, l| b.lookup(l, Provider::Software))?
     else {
         return Err(Fault::Refused);
     };
     if Identity::from_spki(&expected) != identity {
         return Err(Fault::Mismatch);
     }
-    if step(backend, &lease, |b, l| b.lookup(l, Provider::AlternateTpm))? != Presence::Absent {
+    if step(backend, lease, |b, l| b.lookup(l, Provider::AlternateTpm))? != Presence::Absent {
         return Err(Fault::Refused);
     }
-    let verified = step(backend, &lease, |b, l| {
+    let verified = step(backend, lease, |b, l| {
         b.verify_expected_software(l, &expected)
     })?;
     if verified != expected {
         return Err(Fault::Mismatch);
     }
     Ok(identity)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnrollmentStatus {
+    NeedsSetup,
+    Ready(Identity),
+}
+
+/// Advisory only: an explicit setup action must recheck all state via create.
+pub(crate) fn status<B: Backend>(backend: &mut B) -> Result<EnrollmentStatus, Fault> {
+    if !backend.product_admitted() {
+        return Err(Fault::WrongPackage);
+    }
+    let lease = backend.claim()?;
+    match step(backend, &lease, B::read_marker)? {
+        Marker::Absent => {
+            require_absent(backend, &lease)?;
+            Ok(EnrollmentStatus::NeedsSetup)
+        }
+        marker @ Marker::Ready { .. } => {
+            verify_ready(backend, &lease, marker).map(EnrollmentStatus::Ready)
+        }
+        Marker::Malformed | Marker::Pending { .. } => Err(Fault::Refused),
+    }
+}
+
+/// The actual held CNG key's public identity must match before creating
+/// a signing-capable object or starting a proof.
+pub(crate) fn prove_expected_public_key<T>(
+    actual: &P256Spki,
+    expected: &P256Spki,
+    proof: impl FnOnce() -> Result<T, crate::Error>,
+) -> Result<T, crate::Error> {
+    if actual != expected {
+        return Err(crate::Error::Unauthorized);
+    }
+    proof()
 }
 
 #[cfg(test)]
@@ -699,5 +751,157 @@ mod tests {
             assert_eq!(b.calls.last(), Some(&stage));
             b.no_mutation();
         }
+    }
+
+    #[test]
+    fn status_needs_setup_only_after_both_absences_under_one_lease() {
+        let mut b = Fake::new();
+        assert_eq!(status(&mut b), Ok(EnrollmentStatus::NeedsSetup));
+        assert_eq!(
+            b.calls,
+            ["scope", "claim", "read_absent", "software", "alternate"]
+        );
+        assert_eq!(b.marker, Marker::Absent);
+        b.no_mutation();
+        assert!(!b.busy.get());
+    }
+
+    #[test]
+    fn status_wrong_scope_busy_or_unproven_marker_never_probes_keys() {
+        let mut b = Fake::new();
+        b.admitted = false;
+        assert_eq!(status(&mut b), Err(Fault::WrongPackage));
+        assert_eq!(b.calls, ["scope"]);
+        b.admitted = true;
+        b.calls.clear();
+        let lease = b.claim().unwrap();
+        assert_eq!(status(&mut b), Err(Fault::Busy));
+        assert_eq!(b.calls, ["claim", "scope", "claim"]);
+        drop(lease);
+        for marker in [
+            Marker::Malformed,
+            Marker::Pending {
+                nonce: [7; 16],
+                provider: Provider::Software,
+            },
+        ] {
+            let mut b = Fake::new();
+            b.marker = marker;
+            assert_eq!(status(&mut b), Err(Fault::Refused));
+            assert_eq!(b.calls.len(), 3);
+            assert!(!b.calls.contains(&"software"));
+            b.no_mutation();
+        }
+    }
+
+    #[test]
+    fn status_unknown_or_existing_key_in_either_provider_is_not_setup() {
+        for provider in [Provider::Software, Provider::AlternateTpm] {
+            for presence in [Ok(Presence::Present(spki(2))), Err(Fault::Key)] {
+                let mut b = Fake::new();
+                let expected = if presence.is_err() {
+                    Fault::Key
+                } else {
+                    Fault::Refused
+                };
+                match provider {
+                    Provider::Software => b.software = presence,
+                    Provider::AlternateTpm => b.alternate = presence,
+                }
+                assert_eq!(status(&mut b), Err(expected));
+                assert_eq!(b.marker, Marker::Absent);
+                b.no_mutation();
+            }
+        }
+    }
+
+    #[test]
+    fn status_ready_proves_exact_key_under_same_lease_without_marker_write() {
+        let mut b = Fake::ready();
+        let old = b.marker.clone();
+        assert_eq!(
+            status(&mut b),
+            Ok(EnrollmentStatus::Ready(Identity::from_spki(&spki(1))))
+        );
+        assert_eq!(
+            b.calls,
+            [
+                "scope",
+                "claim",
+                "read_ready",
+                "software",
+                "alternate",
+                "sign"
+            ]
+        );
+        assert_eq!(b.marker, old);
+        assert!(!b.busy.get());
+    }
+
+    #[test]
+    fn status_ready_mismatch_unknown_or_fence_loss_never_reports_ready() {
+        let mut b = Fake::ready();
+        b.software = Ok(Presence::Present(spki(2)));
+        assert_eq!(status(&mut b), Err(Fault::Mismatch));
+        b.no_mutation();
+        let mut b = Fake::ready();
+        b.alternate = Err(Fault::Key);
+        assert_eq!(status(&mut b), Err(Fault::Key));
+        b.no_mutation();
+        for stage in ["read_absent", "software", "alternate"] {
+            let mut b = Fake::new();
+            b.lose = Some(stage);
+            assert_eq!(status(&mut b), Err(Fault::Fenced));
+            assert_eq!(b.calls.last(), Some(&stage));
+            b.no_mutation();
+        }
+        let mut b = Fake::ready();
+        b.lose = Some("sign");
+        assert_eq!(status(&mut b), Err(Fault::Fenced));
+        assert_eq!(b.calls.last(), Some(&"sign"));
+    }
+
+    #[test]
+    fn setup_status_does_not_authorize_later_creation_after_state_changes() {
+        let mut b = Fake::new();
+        assert_eq!(status(&mut b), Ok(EnrollmentStatus::NeedsSetup));
+        b.calls.clear();
+        b.marker = Marker::Pending {
+            nonce: [7; 16],
+            provider: Provider::Software,
+        };
+        assert_eq!(create(&mut b), Err(Fault::Refused));
+        b.no_mutation();
+        let mut b = Fake::new();
+        assert_eq!(status(&mut b), Ok(EnrollmentStatus::NeedsSetup));
+        b.calls.clear();
+        b.software = Ok(Presence::Present(spki(2)));
+        assert_eq!(create(&mut b), Err(Fault::Refused));
+        b.no_mutation();
+    }
+
+    #[test]
+    fn held_public_key_mismatch_never_invokes_proof_and_exact_match_invokes_once() {
+        let calls = Cell::new(0);
+        let expected = spki(1);
+        let changed = spki(2);
+        assert!(prove_expected_public_key(&changed, &expected, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(prove_expected_public_key(&expected, &expected, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(calls.get(), 1);
+        assert!(prove_expected_public_key(&expected, &expected, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(crate::Error::Unauthorized)
+        })
+        .is_err());
+        assert_eq!(calls.get(), 2);
     }
 }

@@ -17,13 +17,13 @@ pub mod nearby;
 pub mod policy;
 pub mod receiver;
 #[cfg(windows)]
-pub mod windows_cng;
+pub(crate) mod windows_cng;
 pub mod wire;
 
 #[cfg(test)]
 mod durable_receipts_tests;
-#[cfg(test)]
-mod windows_identity_enrollment;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_identity_enrollment;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

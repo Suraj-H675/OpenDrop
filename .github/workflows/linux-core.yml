@@ -59,6 +59,13 @@ jobs:
             windows_identity_enrollment::tests::successful_but_changed_marker_readback_never_returns_identity
             windows_identity_enrollment::tests::zero_nonce_refuses_create_and_verify_before_mutation
             windows_identity_enrollment::tests::ready_fence_loss_before_sign_refuses_without_signing
+            windows_identity_enrollment::tests::status_needs_setup_only_after_both_absences_under_one_lease
+            windows_identity_enrollment::tests::status_wrong_scope_busy_or_unproven_marker_never_probes_keys
+            windows_identity_enrollment::tests::status_unknown_or_existing_key_in_either_provider_is_not_setup
+            windows_identity_enrollment::tests::status_ready_proves_exact_key_under_same_lease_without_marker_write
+            windows_identity_enrollment::tests::status_ready_mismatch_unknown_or_fence_loss_never_reports_ready
+            windows_identity_enrollment::tests::setup_status_does_not_authorize_later_creation_after_state_changes
+            windows_identity_enrollment::tests::held_public_key_mismatch_never_invokes_proof_and_exact_match_invokes_once
           )
           report="$RUNNER_TEMP/opendrop-core-regressions.txt"
           cargo test --frozen -p opendrop-core --lib --no-default-features \
