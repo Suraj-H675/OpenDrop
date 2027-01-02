@@ -1,5 +1,5 @@
 using System;
-using System.Threading;
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -18,9 +18,8 @@ internal sealed class GrantedFileInspectionPanel
     private readonly Button _cancel = new() { Content = "Cancel", IsEnabled = false };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly DispatcherQueueTimer _selectionExpiry;
-    private StorageFile? _selected;
-    private CancellationTokenSource? _inspection;
-    private bool _active, _picking, _closed;
+    private readonly GrantedInspectionSession _session = new();
+    private long? _timerTicket;
 
     internal GrantedFileInspectionPanel(Window window, StackPanel panel)
     {
@@ -36,125 +35,129 @@ internal sealed class GrantedFileInspectionPanel
         panel.Children.Add(_cancel);
         panel.Children.Add(_status);
         _selectionExpiry = window.DispatcherQueue.CreateTimer();
-        _selectionExpiry.Interval = TimeSpan.FromMinutes(2);
         _selectionExpiry.IsRepeating = false;
-        _selectionExpiry.Tick += (_, _) => ClearSelection("Selection expired. Choose the file again.");
+        _selectionExpiry.Tick += (_, _) =>
+        {
+            if (_timerTicket is long ticket && _session.ExpireSelection(ticket, Stopwatch.GetTimestamp()))
+                _status.Text = "Selection expired. Choose the file again.";
+            ArmSelectionExpiry();
+            Refresh();
+        };
         _select.Click += Choose;
         _inspect.Click += Inspect;
         _cancel.Click += (_, _) => Cancel();
         window.Activated += (_, args) =>
         {
-            _active = args.WindowActivationState != WindowActivationState.Deactivated;
-            if (!_active && !_picking)
-            {
-                Cancel();
-                _status.Text = "Inspection is not retained when the window loses focus.";
-            }
+            bool active = args.WindowActivationState != WindowActivationState.Deactivated;
+            _session.SetActive(active);
+            ArmSelectionExpiry();
             Refresh();
         };
         window.Closed += (_, _) =>
         {
-            _closed = true;
             _selectionExpiry.Stop();
-            _selected = null;
-            _inspection?.Cancel();
+            _timerTicket = null;
+            _session.Close();
         };
         Refresh();
     }
 
     private void Refresh()
     {
-        if (_closed) return;
-        bool idle = !_picking && _inspection is null;
-        _select.IsEnabled = _active && idle;
-        _inspect.IsEnabled = _active && idle && _selected is not null;
-        _cancel.IsEnabled = _active && (_selected is not null || _inspection is not null);
+        if (_session.Closed) return;
+        _select.IsEnabled = _session.CanChoose;
+        _inspect.IsEnabled = _session.CanInspect;
+        _cancel.IsEnabled = _session.CanCancel;
     }
 
-    private void ClearSelection(string status)
+    private void ArmSelectionExpiry()
     {
         _selectionExpiry.Stop();
-        _selected = null;
-        if (!_closed) _status.Text = status;
-        Refresh();
+        _timerTicket = null;
+        if (_session.Selection is not { } selected) return;
+        long now = Stopwatch.GetTimestamp();
+        if (_session.ExpireSelection(selected.Ticket, now))
+        {
+            _status.Text = "Selection expired. Choose the file again.";
+            return;
+        }
+        _timerTicket = selected.Ticket;
+        _selectionExpiry.Interval = TimeSpan.FromSeconds(
+            Math.Max(0.001, (double)(selected.Deadline - now) / Stopwatch.Frequency));
+        _selectionExpiry.Start();
     }
 
     private void Cancel()
     {
-        _inspection?.Cancel();
-        ClearSelection(_inspection is null ? "Selection cleared." : "Canceling inspection...");
+        if (!_session.CanCancel) return;
+        _session.Cancel();
+        _status.Text = _session.Inspecting ? "Canceling inspection..." : "Selection or result cleared.";
+        ArmSelectionExpiry();
+        Refresh();
     }
 
     private async void Choose(object sender, RoutedEventArgs args)
     {
-        if (_closed || !_active || _picking || _inspection is not null) return;
-        ClearSelection("");
-        _picking = true;
+        if (_session.BeginPick() is not long ticket) return;
+        _status.Text = "";
+        ArmSelectionExpiry();
         Refresh();
+        StorageFile? selected = null;
+        bool failed = false;
         try
         {
             var picker = new FileOpenPicker();
             picker.FileTypeFilter.Add("*");
             WinRT.Interop.InitializeWithWindow.Initialize(picker,
                 WinRT.Interop.WindowNative.GetWindowHandle(_window));
-            var selected = await picker.PickSingleFileAsync();
-            if (_closed) return;
-            if (!_active)
-            {
-                _status.Text = "The window is inactive. Choose the file again when it has focus.";
-                return;
-            }
-            if (selected is null)
-            {
-                _status.Text = "No file selected.";
-                return;
-            }
-            _selected = selected;
-            _selectionExpiry.Start();
-            _status.Text = "One file selected. Select Inspect to read it.";
+            selected = await picker.PickSingleFileAsync();
         }
         catch (Exception)
         {
-            if (!_closed) ClearSelection("Unable to select a file.");
+            failed = true;
         }
-        finally
-        {
-            _picking = false;
-            Refresh();
-        }
+        if (!_session.CompletePick(ticket, selected, Stopwatch.GetTimestamp())) return;
+        _status.Text = _session.Selection is not null ? "One file selected. Select Inspect to read it." :
+            failed ? "Unable to select a file." : "No file selected.";
+        ArmSelectionExpiry();
+        Refresh();
     }
 
     private async void Inspect(object sender, RoutedEventArgs args)
     {
-        if (_closed || !_active || _picking || _inspection is not null || _selected is not StorageFile selected) return;
-        ClearSelection("Inspecting...");
-        using var operation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        _inspection = operation;
+        bool hadSelection = _session.Selection is not null;
+        var operation = _session.BeginInspect(Stopwatch.GetTimestamp());
+        if (operation is null)
+        {
+            if (hadSelection && _session.Selection is null)
+                _status.Text = "Selection expired. Choose the file again.";
+            ArmSelectionExpiry();
+            Refresh();
+            return;
+        }
+        _status.Text = "Inspecting...";
+        ArmSelectionExpiry();
         Refresh();
+        GrantedFileInspection.Result? result = null;
         try
         {
-            var result = await GrantedFileInspection.InspectAsync(selected, operation.Token);
-            if (!_closed && _active && !operation.IsCancellationRequested)
-                _status.Text = $"{result.Name}\n{result.Bytes} bytes\nSHA-256: {result.Sha256}\nInspected only. Not transferred.";
-            else if (!_closed && _active)
-                _status.Text = "Inspection canceled.";
-        }
-        catch (OperationCanceledException)
-        {
-            if (!_closed && _active) _status.Text = "Inspection canceled.";
+            result = await GrantedFileInspection.InspectAsync(operation.File, operation.Token);
         }
         catch (Exception)
         {
-            if (!_closed && _active)
-                _status.Text = operation.IsCancellationRequested ? "Inspection canceled." :
-                    "Unable to safely inspect this file. Choose another local NTFS file.";
+            // No raw paths/errors are shown.
         }
         finally
         {
-            // Even timeout/cancel waits for the broker and all pending reads
-            // to drain before permitting another picker/inspection.
-            _inspection = null;
-            Refresh();
+            var completion = _session.CompleteInspection(operation, result);
+            if (!_session.Closed && completion != GrantedInspectionSession.Completion.Stale)
+            {
+                _status.Text = completion == GrantedInspectionSession.Completion.Canceled ? "Inspection canceled." :
+                    _session.Result is { } verified ?
+                        $"{verified.Name}\n{verified.Bytes} bytes\nSHA-256: {verified.Sha256}\nInspected only. Not transferred." :
+                        "Unable to safely inspect this file. Choose another local NTFS file.";
+                Refresh();
+            }
         }
     }
 }

@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../OpenDrop.Windows/GrantedFileInspection.cs" Link="GrantedFileInspection.cs" />
+    <Compile Include="../OpenDrop.Windows/GrantedInspectionSession.cs" Link="GrantedInspectionSession.cs" />
     <AssemblyMetadata Include="OpenDropFixtureRoot" Value="$(OpenDropFixtureRoot)" />
   </ItemGroup>
   <Target Name="RequireOwnedFixtureOutput" BeforeTargets="CoreCompile">

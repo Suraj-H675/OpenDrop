@@ -10,7 +10,12 @@ Normal launch also offers an explicit local-file inspection: choose one file
 through the OS picker, then select Inspect to view its byte count and SHA-256.
 It reads at most 64 MiB of an accepted fixed local NTFS file via the granted
 StorageFile, not by reopening a displayed path, and does not send, queue,
-copy, or persist its contents or grant. Cloud/provider-managed files are not
+copy, or persist its contents or grant. An unconsumed in-memory selection
+expires after two minutes; switching focus does not extend that deadline or
+clear the local result. Only an explicit Inspect action in the active window
+starts reading. Cancel, choosing another file, or closing clears the local
+selection/result; a canceled read stays busy until pending I/O drains.
+Cloud/provider-managed files are not
 an offline guarantee. The Share Target still fails closed. The build-only
 gate tests synthetic StorageFiles, not actual packaged picker consent or GUI
 activation; physical Windows 11 runtime and transfers remain unverified.

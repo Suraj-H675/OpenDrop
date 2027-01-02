@@ -55,6 +55,7 @@ internal static class GrantedFileInspectionTests
         var path = Path.Combine(root, "selected.bin");
         await CreateFile(path, data);
         StorageFile selected = await StorageFile.GetFileFromPathAsync(path);
+        GrantedInspectionSessionTests.Run(selected);
         var result = await GrantedFileInspection.InspectAsync(selected, CancellationToken.None);
         Require(result.Name == "selected.bin" && result.Bytes == data.Length &&
                 result.Sha256 == Convert.ToHexString(SHA256.HashData(data)), "actual selected file and digest");
