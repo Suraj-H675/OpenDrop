@@ -14,6 +14,8 @@ linux-kwallet-gpg = ["linux-qt-consent"]
 hosted-guest-fixture = []
 # Native Windows package adapter only; no Android/Linux feature reach.
 windows-enrollment-product = ["dep:windows"]
+# Synthetic IP Helper projection tests; no runtime socket or OS queries.
+windows-nearby-native-qa = ["dep:windows", "windows/Win32_NetworkManagement_IpHelper", "windows/Win32_NetworkManagement_Ndis", "windows/Win32_Networking_WinSock"]
 
 [dependencies]
 # Offline cached, mature SQLite API; review/update at a deliberate dependency gate.

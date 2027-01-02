@@ -2,6 +2,10 @@
 //! snapshots are NOT operating-system or consent authority; no sockets here.
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+#[cfg(all(windows, target_arch = "x86_64", feature = "windows-nearby-native-qa"))]
+#[path = "windows_nearby_native_fixture.rs"]
+mod native_fixture;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WifiFacts {
     ieee80211: bool,

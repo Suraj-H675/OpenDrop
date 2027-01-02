@@ -152,6 +152,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain unavailable' }
           $target = Join-Path $env:RUNNER_TEMP "opendrop-enrollment-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           if (Test-Path -LiteralPath $target) { throw 'Enrollment build output already exists' }
+          # Exact synthetic IP Helper projection cases only; no real OS queries, keys, or sockets.
+          $nearbyCases = @(
+            'windows_nearby_policy::native_fixture::tests::projected_ipv4_wifi_route_and_endpoints_are_exact',
+            'windows_nearby_policy::native_fixture::tests::projected_link_flags_and_address_lifetimes_never_fabricate_wifi',
+            'windows_nearby_policy::native_fixture::tests::projected_join_conflicts_bad_family_and_snapshot_change_refuse',
+            'windows_nearby_policy::native_fixture::tests::projected_route_bad_family_expired_loopback_and_wrong_witness_refused'
+          )
+          $nearbyResult = @(& cargo "+$toolchain" test --locked --target x86_64-pc-windows-msvc --target-dir $target -p opendrop-core --lib --features windows-nearby-native-qa -j2 -- --exact @nearbyCases --color never --format pretty)
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic Windows nearby projection failed' }
+          $nearbyResult | Write-Host
+          foreach ($case in $nearbyCases) {
+            if (@($nearbyResult | Where-Object { $_ -cmatch "^test $([regex]::Escape($case)) \.\.\. ok$" }).Count -ne 1) {
+              throw 'Expected exact synthetic Windows nearby case did not pass'
+            }
+          }
           cargo "+$toolchain" rustc --locked --release --target x86_64-pc-windows-msvc --target-dir $target -p opendrop-core --lib --features windows-enrollment-product --crate-type cdylib -j2
           if ($LASTEXITCODE -ne 0) { throw 'Native enrollment bridge compile failed' }
           $dll = Join-Path $target 'x86_64-pc-windows-msvc/release/opendrop_core.dll'
