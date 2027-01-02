@@ -70,6 +70,11 @@ jobs:
             windows_enrollment_boundary::tests::poison_overrides_every_result
             windows_enrollment_boundary::tests::checked_release_keeps_exact_advisory_result
             windows_enrollment_boundary::tests::preclaim_refusal_and_busy_remain_distinct
+            windows_nearby_policy::tests::windows_nearby_one_wifi_directed_broadcast_and_listener
+            windows_nearby_policy::tests::windows_nearby_unknown_or_unqualified_link_refused
+            windows_nearby_policy::tests::windows_nearby_ambiguous_link_or_nonprivate_source_refused
+            windows_nearby_policy::tests::windows_nearby_route_must_be_exact_fresh_on_link_nondefault
+            windows_nearby_policy::tests::windows_nearby_tcp_peer_exact_listener_and_private_host
           )
           report="$RUNNER_TEMP/opendrop-core-regressions.txt"
           cargo test --frozen -p opendrop-core --lib --no-default-features \
