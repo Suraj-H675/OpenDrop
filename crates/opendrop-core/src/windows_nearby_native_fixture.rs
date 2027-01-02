@@ -15,6 +15,9 @@ use windows::Win32::{
     },
 };
 
+#[path = "windows_nearby_readiness.rs"]
+mod readiness;
+
 const MAX_INTERFACES: usize = 1024;
 const MAX_IPV4_ROWS: usize = 4096;
 
@@ -152,7 +155,7 @@ mod tests {
     const BROADCAST: Ipv4Addr = Ipv4Addr::new(192, 168, 17, 255);
     const NETWORK: Ipv4Addr = Ipv4Addr::new(192, 168, 17, 0);
 
-    fn sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
+    pub(super) fn sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
         SOCKADDR_INET {
             Ipv4: SOCKADDR_IN {
                 sin_family: AF_INET,
@@ -166,7 +169,7 @@ mod tests {
             },
         }
     }
-    fn link() -> MIB_IF_ROW2 {
+    pub(super) fn link() -> MIB_IF_ROW2 {
         let mut row = MIB_IF_ROW2::default();
         row.InterfaceLuid = NET_LUID_LH { Value: 17 };
         row.InterfaceIndex = 9;
@@ -180,7 +183,7 @@ mod tests {
         row.MediaConnectState = MediaConnectStateConnected;
         row
     }
-    fn address() -> MIB_UNICASTIPADDRESS_ROW {
+    pub(super) fn address() -> MIB_UNICASTIPADDRESS_ROW {
         let mut row = MIB_UNICASTIPADDRESS_ROW::default();
         row.Address = sockaddr(LOCAL);
         row.InterfaceLuid = NET_LUID_LH { Value: 17 };
@@ -192,7 +195,7 @@ mod tests {
         row.SkipAsSource = false;
         row
     }
-    fn route() -> MIB_IPFORWARD_ROW2 {
+    pub(super) fn route() -> MIB_IPFORWARD_ROW2 {
         let mut row = MIB_IPFORWARD_ROW2::default();
         row.InterfaceLuid = NET_LUID_LH { Value: 17 };
         row.InterfaceIndex = 9;

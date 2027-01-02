@@ -157,7 +157,11 @@ jobs:
             'windows_nearby_policy::native_fixture::tests::projected_ipv4_wifi_route_and_endpoints_are_exact',
             'windows_nearby_policy::native_fixture::tests::projected_link_flags_and_address_lifetimes_never_fabricate_wifi',
             'windows_nearby_policy::native_fixture::tests::projected_join_conflicts_bad_family_and_snapshot_change_refuse',
-            'windows_nearby_policy::native_fixture::tests::projected_route_bad_family_expired_loopback_and_wrong_witness_refused'
+            'windows_nearby_policy::native_fixture::tests::projected_route_bad_family_expired_loopback_and_wrong_witness_refused',
+            'windows_nearby_policy::native_fixture::readiness::tests::readiness_exact_before_route_after_and_no_address_output',
+            'windows_nearby_policy::native_fixture::readiness::tests::readiness_ineligible_or_unsafe_never_queries_route',
+            'windows_nearby_policy::native_fixture::readiness::tests::readiness_changed_snapshot_or_route_witness_refuses',
+            'windows_nearby_policy::native_fixture::readiness::tests::readiness_query_failure_never_retries_or_falls_back'
           )
           $nearbyResult = @(& cargo "+$toolchain" test --locked --target x86_64-pc-windows-msvc --target-dir $target -p opendrop-core --lib --features windows-nearby-native-qa -j2 -- --exact @nearbyCases --color never --format pretty)
           if ($LASTEXITCODE -ne 0) { throw 'Synthetic Windows nearby projection failed' }
